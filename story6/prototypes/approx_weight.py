@@ -110,5 +110,5 @@ ax.set_title(f'max|error| = {max_abs_err:.3e}   '
 ax.grid(True)
 
 plt.tight_layout()
-plt.savefig('weight_approx.png', dpi=150, bbox_inches='tight')
+#plt.savefig('weight_approx.png', dpi=150, bbox_inches='tight')
 plt.show()

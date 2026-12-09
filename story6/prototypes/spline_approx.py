@@ -407,5 +407,5 @@ if __name__ == "__main__":
     ax.legend()
 
     plt.tight_layout()
-    plt.savefig('spline_approx_demo.png', dpi=150, bbox_inches='tight')
+    #plt.savefig('spline_approx_demo.png', dpi=150, bbox_inches='tight')
     plt.show()
