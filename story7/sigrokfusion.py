@@ -237,7 +237,7 @@ class SignalPlotWidget(QWidget):
     LEFT_AXIS_WIDTH = 70
     ROW_HEIGHT = 140            # px на один график
     ROW_SPACING = 10            # px между графиками
-    BOTTOM_AXIS_HEIGHT = 30     # доп. высота для нижнего графика под подписи X
+    BOTTOM_AXIS_HEIGHT = 60     # высота нижней оси с подписями
     BOTTOM_AXIS_THIN = 10       # высота нижней оси без подписей (у верхних)
 
     def __init__(self, parent=None):
@@ -375,12 +375,6 @@ class SignalPlotWidget(QWidget):
         for i, ch in enumerate(channels):
             pi = self.glw.addPlot(row=i, col=0)
 
-            # высота: нижний график получает запас под подписи X
-            if i == n_ch - 1:
-                pi.setFixedHeight(self.ROW_HEIGHT + self.BOTTOM_AXIS_HEIGHT)
-            else:
-                pi.setFixedHeight(self.ROW_HEIGHT)
-
             pi.setMouseEnabled(x=True, y=False)
             pi.disableAutoRange()
             pi.showGrid(x=True, y=True, alpha=0.3)
@@ -391,6 +385,7 @@ class SignalPlotWidget(QWidget):
             if i == n_ch - 1:
                 pi.setLabel('bottom', 'Сэмпл')
                 pi.getAxis('bottom').setHeight(self.BOTTOM_AXIS_HEIGHT)
+                pi.getAxis('bottom').setStyle(showValues=True)
             else:
                 pi.getAxis('bottom').setStyle(showValues=False)
                 pi.getAxis('bottom').setHeight(self.BOTTOM_AXIS_THIN)
@@ -398,6 +393,12 @@ class SignalPlotWidget(QWidget):
             # ось Y — без подписи, фиксированная ширина
             pi.showAxis('left', True)
             pi.getAxis('left').setWidth(self.LEFT_AXIS_WIDTH)
+
+            # высота строки задаётся в layout, а не у PlotItem
+            row_h = self.ROW_HEIGHT
+            if i == n_ch - 1:
+                row_h += self.BOTTOM_AXIS_HEIGHT
+            self.glw.ci.layout.setRowFixedHeight(i, row_h)
 
             pen = pg.mkPen(channel_color(i), width=1)
             if ch['is_logic']:
@@ -422,11 +423,13 @@ class SignalPlotWidget(QWidget):
         # промежутки между графиками
         self.glw.ci.layout.setSpacing(self.ROW_SPACING)
 
-        # фиксированная высота контента
+        # фиксированная высота контента + запас под нижнюю ось и поля
         total_h = ((n_ch - 1) * self.ROW_HEIGHT
                    + (self.ROW_HEIGHT + self.BOTTOM_AXIS_HEIGHT)
-                   + max(0, n_ch - 1) * self.ROW_SPACING)
+                   + max(0, n_ch - 1) * self.ROW_SPACING
+                   + self.BOTTOM_AXIS_HEIGHT)
         self.glw.setFixedHeight(total_h)
+        self.glw.setContentsMargins(0, 0, 0, self.BOTTOM_AXIS_HEIGHT)
 
         master = self._plots[0]
         for pi in self._plots[1:]:
