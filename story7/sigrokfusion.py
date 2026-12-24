@@ -1,0 +1,1076 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SRZIP Signal Combiner — объединение нескольких файлов Sigrok/PulseView (.srzip)
+с выравниванием по времени по якорю (точке склейки).
+
+Автор: anonimous <shkolnick.kun@gmail.com>
+
+Лиценизия: AGPLv3
+
+Требует: Python 3, PyQt5, numpy, pyqtgraph.
+"""
+
+import sys
+import os
+import re
+import struct
+import zipfile
+import colorsys
+
+import numpy as np
+
+import pyqtgraph as pg
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBoxLayout,
+    QPushButton, QFileDialog, QMessageBox, QLabel, QSpinBox,
+    QFormLayout, QGroupBox, QCheckBox, QLineEdit, QProgressBar,
+    QSplitter, QScrollArea, QFrame, QToolBar,
+)
+from PyQt5.QtCore import Qt, pyqtSignal, QTimer
+from PyQt5.QtGui import QCursor
+
+
+# ============================================================================
+# Генерация палитры (золотое сечение по оттенку)
+# ============================================================================
+
+def channel_color(index: int) -> str:
+    h = (index * 0.618033988749895) % 1.0
+    r, g, b = colorsys.hsv_to_rgb(h, 0.7, 0.9)
+    return f'#{int(r * 255):02x}{int(g * 255):02x}{int(b * 255):02x}'
+
+
+# ============================================================================
+# SRZIP I/O
+# ============================================================================
+
+def parse_samplerate(s: str):
+    if not s:
+        return None
+    s = s.strip().lower()
+    s = re.sub(r'\s*(hz|per\s*second|/s)\s*$', '', s).strip()
+    m = re.match(r'^\s*([0-9]*\.?[0-9]+)\s*([kmg]?)\s*$', s)
+    if m:
+        val = float(m.group(1))
+        mult = {'': 1.0, 'k': 1e3, 'm': 1e6, 'g': 1e9}.get(m.group(2), 1.0)
+        return val * mult
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def read_metadata(path: str) -> dict:
+    with zipfile.ZipFile(path, 'r') as zf:
+        if 'metadata' not in zf.namelist():
+            raise ValueError(f"Файл {path} не содержит metadata")
+        txt = zf.read('metadata').decode('utf-8', errors='replace')
+        names = zf.namelist()
+
+    sections = {}
+    cur = None
+    for line in txt.splitlines():
+        line = line.rstrip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            cur = line[1:-1].strip()
+            sections.setdefault(cur, {})
+        elif '=' in line and cur is not None:
+            k, v = line.split('=', 1)
+            sections[cur][k.strip()] = v.strip()
+
+    dev = sections.get('device 1', {})
+
+    probes = {}
+    for k, v in dev.items():
+        m = re.match(r'^probe(\d+)(?:\s+name)?$', k)
+        if m:
+            probes[int(m.group(1))] = v
+
+    analog = {}
+    for k, v in dev.items():
+        m = re.match(r'^analog(\d+)(?:\s+name)?$', k)
+        if m:
+            analog[int(m.group(1))] = v
+
+    probe_keys = sorted(probes.keys())
+    if probe_keys and probe_keys[0] != 1:
+        base = probe_keys[0]
+        probes = {k - base + 1: v for k, v in probes.items()}
+        print(f"[read_metadata] probe keys normalized: base={base} -> {sorted(probes.keys())}")
+
+    analog_file_nums = sorted({
+        int(m.group(1))
+        for n in names
+        for m in [re.match(r'^analog-1-(\d+)-\d+$', n)]
+        if m
+    })
+
+    analog_keys = sorted(analog.keys())
+    analog_map = {}
+    if analog_file_nums:
+        for key in analog_keys:
+            if key in analog_file_nums:
+                analog_map[key] = key
+            else:
+                idx = analog_keys.index(key)
+                if idx < len(analog_file_nums):
+                    analog_map[key] = analog_file_nums[idx]
+    else:
+        for key in analog_keys:
+            analog_map[key] = key
+
+    return {
+        'sections': sections,
+        'samplerate_hz': parse_samplerate(dev.get('samplerate', '')),
+        'total_probes': int(dev.get('total probes', 0) or 0),
+        'unitsize': max(1, int(dev.get('unitsize', 1) or 1)),
+        'capturefile': dev.get('capturefile', 'logic-1'),
+        'probes': probes,
+        'analog': analog,
+        'analog_map': analog_map,
+        'total_analog': len(analog_keys),
+        'raw_dev': dev,
+    }
+
+
+def read_logic_data(path: str, meta: dict) -> bytes:
+    with zipfile.ZipFile(path, 'r') as zf:
+        names = zf.namelist()
+        cap = meta['capturefile']
+
+        chunks = []
+        for n in names:
+            m = re.match(rf'^{re.escape(cap)}-(\d+)$', n)
+            if m:
+                chunks.append((int(m.group(1)), n))
+        if chunks:
+            chunks.sort()
+            return b''.join(zf.read(n) for _, n in chunks)
+
+        if cap in names:
+            return zf.read(cap)
+
+        if 'logic-1' in names:
+            return zf.read('logic-1')
+
+        chunks = []
+        for n in names:
+            m = re.match(r'^logic-1-(\d+)$', n)
+            if m:
+                chunks.append((int(m.group(1)), n))
+        if chunks:
+            chunks.sort()
+            return b''.join(zf.read(n) for _, n in chunks)
+
+        return b''
+
+
+def read_analog_data(path: str, global_idx: int):
+    with zipfile.ZipFile(path, 'r') as zf:
+        names = zf.namelist()
+        chunks = []
+        for n in names:
+            m = re.match(rf'^analog-1-{global_idx}-(\d+)$', n)
+            if m:
+                chunks.append((int(m.group(1)), n))
+        if not chunks:
+            return None
+        chunks.sort()
+        buf = b''.join(zf.read(n) for _, n in chunks)
+    count = len(buf) // 4
+    return np.frombuffer(buf[:count * 4], dtype='<f4').copy()
+
+
+def write_srzip(path, logic_bytes, unitsize, probe_names,
+                analog_names, analog_data, samplerate_hz):
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_STORED) as zf:
+        zf.writestr('version', '2')
+
+        meta_lines = [
+            '[global]',
+            'sigrok version=0.5.2',
+            '',
+            '[device 1]',
+        ]
+        if probe_names:
+            meta_lines.append('capturefile=logic-1')
+        meta_lines.append(f'total probes={len(probe_names)}')
+        meta_lines.append(f'samplerate={samplerate_hz:.0f} Hz')
+        meta_lines.append(f'unitsize={unitsize}')
+
+        for i, name in enumerate(probe_names, 1):
+            meta_lines.append(f'probe{i}={name}')
+
+        if analog_names:
+            meta_lines.append(f'total analog={len(analog_names)}')
+            for i, name in enumerate(analog_names, 1):
+                meta_lines.append(f'analog{i}={name}')
+
+        zf.writestr('metadata', '\n'.join(meta_lines))
+
+        if probe_names:
+            if logic_bytes:
+                chunk_size = 4 * 1024 * 1024
+                for idx, start in enumerate(range(0, len(logic_bytes), chunk_size), 1):
+                    zf.writestr(f'logic-1-{idx}', logic_bytes[start:start + chunk_size])
+            else:
+                zf.writestr('logic-1-1', b'')
+
+        n_probes = len(probe_names)
+        for ch_num, samples in analog_data.items():
+            global_num = n_probes + ch_num
+            buf = struct.pack(f'<{len(samples)}f', *samples)
+            zf.writestr(f'analog-1-{global_num}-1', buf)
+
+
+# ============================================================================
+# SignalPlotWidget — фиксированная высота графиков + вертикальная прокрутка
+# ============================================================================
+
+class SignalPlotWidget(QWidget):
+    sample_selected = pyqtSignal(int)
+
+    MAX_TOTAL_POINTS = 200_000
+    LEFT_AXIS_WIDTH = 70
+    ROW_HEIGHT = 140            # px на один график
+    ROW_SPACING = 10            # px между графиками
+    BOTTOM_AXIS_HEIGHT = 30     # доп. высота для нижнего графика под подписи X
+    BOTTOM_AXIS_THIN = 10       # высота нижней оси без подписей (у верхних)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.glw = pg.GraphicsLayoutWidget()
+        self.glw.setBackground('w')
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.glw)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.scroll)
+
+        self._plots = []
+        self._curves = []
+        self._series = []
+        self._vlines = []
+        self._redraw_pending = False
+
+        self.glw.scene().sigMouseClicked.connect(self._on_click)
+
+    def _on_click(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        pos = event.scenePos()
+        for pi in self._plots:
+            if pi.sceneBoundingRect().contains(pos):
+                vb = pi.getViewBox()
+                mouse_point = vb.mapSceneToView(pos)
+                idx = int(round(mouse_point.x()))
+                if idx >= 0:
+                    self._set_vline(idx)
+                    self.sample_selected.emit(idx)
+                return
+
+    def _set_vline(self, idx):
+        for vl in self._vlines:
+            vl.setPos(idx)
+
+    def _on_master_x_changed(self, vb, x_range):
+        if self._redraw_pending:
+            return
+        self._redraw_pending = True
+        QTimer.singleShot(0, lambda: self._do_redraw(x_range))
+
+    def _do_redraw(self, x_range):
+        self._redraw_pending = False
+        x0, x1 = x_range
+        if x1 <= x0:
+            return
+        self._redraw_visible(x0, x1)
+
+    def _redraw_visible(self, x0, x1):
+        n_vis = int(x1 - x0) + 1
+        n_series = len(self._series)
+        if n_vis <= 0 or n_series == 0:
+            return
+        per_curve = max(1000, self.MAX_TOTAL_POINTS // n_series)
+        step = max(1, n_vis // per_curve)
+
+        for item, series in zip(self._curves, self._series):
+            x = series['x']
+            y = series['y']
+            i0 = max(0, int(x0))
+            i1 = min(len(x), int(x1) + 1)
+            if i1 <= i0:
+                item.setData([], [])
+                continue
+            xs = x[i0:i1:step]
+            ys = y[i0:i1:step]
+            item.setData(xs, ys)
+
+    def set_data(self, logic_arr, analog_dict, probes, analog_names):
+        self.glw.clear()
+        self._plots = []
+        self._curves = []
+        self._series = []
+        self._vlines = []
+
+        if logic_arr is None or logic_arr.shape[0] == 0:
+            if not analog_dict:
+                print("[set_data] нет данных")
+                return
+            logic_arr = np.zeros((0, 1), dtype=np.uint8)
+
+        n = logic_arr.shape[0]
+        x = np.arange(n, dtype=np.float32)
+
+        channels = []
+
+        for k, pidx in enumerate(sorted(probes)):
+            bit_index = pidx - 1
+            col = bit_index // 8
+            bit = bit_index % 8
+            if col >= logic_arr.shape[1]:
+                print(f"[set_data] probe{pidx}: col={col} >= shape[1]={logic_arr.shape[1]} — ПРОПУЩЕН")
+                continue
+            bits = ((logic_arr[:, col] >> bit) & 1).astype(np.float32)
+            channels.append({
+                'name': f'probe{pidx}',
+                'is_logic': True,
+                'x': x,
+                'y': bits,
+                'ymin': -0.1,
+                'ymax': 1.1,
+            })
+
+        for aidx, arr in sorted(analog_dict.items()):
+            if arr is None or arr.size == 0:
+                print(f"[set_data] analog{aidx}: пуст — ПРОПУЩЕН")
+                continue
+            xa = np.arange(arr.size, dtype=np.float32)
+            lo, hi = float(arr.min()), float(arr.max())
+            if hi <= lo:
+                hi = lo + 1.0
+            pad = (hi - lo) * 0.05
+            channels.append({
+                'name': f'analog{aidx}',
+                'is_logic': False,
+                'x': xa,
+                'y': arr.astype(np.float32),
+                'ymin': lo - pad,
+                'ymax': hi + pad,
+            })
+
+        if not channels:
+            print("[set_data] нет каналов для отображения")
+            return
+
+        n_ch = len(channels)
+        for i, ch in enumerate(channels):
+            pi = self.glw.addPlot(row=i, col=0)
+
+            # высота: нижний график получает запас под подписи X
+            if i == n_ch - 1:
+                pi.setFixedHeight(self.ROW_HEIGHT + self.BOTTOM_AXIS_HEIGHT)
+            else:
+                pi.setFixedHeight(self.ROW_HEIGHT)
+
+            pi.setMouseEnabled(x=True, y=False)
+            pi.disableAutoRange()
+            pi.showGrid(x=True, y=True, alpha=0.3)
+            pi.setYRange(ch['ymin'], ch['ymax'], padding=0)
+
+            # ось X — на каждом графике; подписи только у нижнего
+            pi.showAxis('bottom', True)
+            if i == n_ch - 1:
+                pi.setLabel('bottom', 'Сэмпл')
+                pi.getAxis('bottom').setHeight(self.BOTTOM_AXIS_HEIGHT)
+            else:
+                pi.getAxis('bottom').setStyle(showValues=False)
+                pi.getAxis('bottom').setHeight(self.BOTTOM_AXIS_THIN)
+
+            # ось Y — без подписи, фиксированная ширина
+            pi.showAxis('left', True)
+            pi.getAxis('left').setWidth(self.LEFT_AXIS_WIDTH)
+
+            pen = pg.mkPen(channel_color(i), width=1)
+            if ch['is_logic']:
+                curve = pi.plot([], [], pen=pen, stepMode='left')
+            else:
+                curve = pi.plot([], [], pen=pen)
+
+            vl = pg.InfiniteLine(angle=90, movable=False,
+                                 pen=pg.mkPen('r', width=2))
+            pi.addItem(vl, ignoreBounds=True)
+
+            self._plots.append(pi)
+            self._curves.append(curve)
+            self._vlines.append(vl)
+            self._series.append({
+                'x': ch['x'],
+                'y': ch['y'],
+                'pen': pen,
+                'is_logic': ch['is_logic'],
+            })
+
+        # промежутки между графиками
+        self.glw.ci.layout.setSpacing(self.ROW_SPACING)
+
+        # фиксированная высота контента
+        total_h = ((n_ch - 1) * self.ROW_HEIGHT
+                   + (self.ROW_HEIGHT + self.BOTTOM_AXIS_HEIGHT)
+                   + max(0, n_ch - 1) * self.ROW_SPACING)
+        self.glw.setFixedHeight(total_h)
+
+        master = self._plots[0]
+        for pi in self._plots[1:]:
+            pi.setXLink(master)
+
+        master.getViewBox().sigXRangeChanged.connect(self._on_master_x_changed)
+
+        max_len = 0
+        for s in self._series:
+            max_len = max(max_len, len(s['x']))
+        if max_len > 0:
+            master.setXRange(0, max_len - 1, padding=0)
+            self._redraw_visible(0, max_len - 1)
+        else:
+            master.setXRange(0, 1, padding=0)
+
+        print(f"[set_data] channels={n_ch} "
+              f"series={len(self._series)} items={len(self._curves)} "
+              f"content_h={total_h}")
+
+
+# ============================================================================
+# PlotTab
+# ============================================================================
+
+class PlotTab(QWidget):
+    def __init__(self, path, meta, parent=None):
+        super().__init__(parent)
+        self.path = path
+        self.meta = meta
+        self._logic_arr = None
+        self._analog_data = {}
+        self._anchor = 0
+
+        self.channel_state = {}
+        for idx in sorted(meta['probes']):
+            self.channel_state[('probe', idx)] = {
+                'checked': True,
+                'name': meta['probes'][idx] or f'probe{idx}',
+            }
+        for idx in sorted(meta['analog']):
+            self.channel_state[('analog', idx)] = {
+                'checked': True,
+                'name': meta['analog'][idx] or f'analog{idx}',
+            }
+
+        self._setup_ui()
+        self._load_data()
+
+    def _setup_ui(self):
+        root = QVBoxLayout(self)
+
+        info = QLabel(
+            f"<b>Файл:</b> {self.path}<br>"
+            f"<b>Частота:</b> {self.meta['samplerate_hz']:.0f} Гц<br>"
+            f"<b>Логических каналов:</b> {len(self.meta['probes'])}<br>"
+            f"<b>Аналоговых каналов:</b> {len(self.meta['analog'])}"
+        )
+        info.setWordWrap(True)
+        root.addWidget(info)
+
+        self.plot_widget = SignalPlotWidget()
+        self.plot_widget.setMinimumHeight(250)
+        self.plot_widget.sample_selected.connect(self._on_sample_selected)
+        root.addWidget(self.plot_widget, 1)
+
+        form = QFormLayout()
+        self.offset_spin = QSpinBox()
+        self.offset_spin.setRange(0, 2_000_000_000)
+        self.offset_spin.setSuffix(" сэмплов")
+        self.offset_spin.setToolTip(
+            "Точка склейки (якорь): индекс сэмпла, по которому файлы "
+            "выравниваются. Данные до и после якоря сохраняются. "
+            "Кликните по графику, чтобы выбрать.")
+        self.offset_spin.valueChanged.connect(self._on_spin_changed)
+        form.addRow("Якорь:", self.offset_spin)
+        root.addLayout(form)
+
+    def _load_data(self):
+        print(f"\n=== Загрузка {self.path} ===")
+        print(f"[_load_data] probes={sorted(self.meta['probes'].keys())}")
+        print(f"[_load_data] analog={sorted(self.meta['analog'].keys())}")
+        print(f"[_load_data] analog_map={self.meta['analog_map']}")
+        print(f"[_load_data] unitsize={self.meta['unitsize']}")
+
+        try:
+            data = read_logic_data(self.path, self.meta)
+            us = self.meta['unitsize']
+            n = len(data) // us if us > 0 else 0
+            self._logic_arr = np.frombuffer(
+                data[:n * us], dtype=np.uint8).reshape(n, us)
+        except Exception as e:
+            self._logic_arr = np.zeros((0, self.meta['unitsize']), dtype=np.uint8)
+            print(f"[_load_data] Ошибка чтения логики: {e}")
+
+        print(f"[_load_data] logic_arr.shape={self._logic_arr.shape}")
+
+        for idx in sorted(self.meta['analog']):
+            global_idx = self.meta['analog_map'].get(idx, idx)
+            try:
+                d = read_analog_data(self.path, global_idx)
+                if d is not None:
+                    self._analog_data[idx] = d
+                    print(f"[_load_data] analog{idx} (global {global_idx}): len={len(d)}")
+                else:
+                    print(f"[_load_data] analog{idx} (global {global_idx}): НЕ НАЙДЕН")
+            except Exception as e:
+                print(f"[_load_data] Ошибка чтения аналога {idx} "
+                      f"(global {global_idx}): {e}")
+
+        print(f"[_load_data] analog_data keys={sorted(self._analog_data.keys())}")
+
+        self.plot_widget.set_data(
+            self._logic_arr, self._analog_data,
+            self.meta['probes'], self.meta['analog'])
+
+    def _on_sample_selected(self, idx):
+        self._anchor = idx
+        self.offset_spin.blockSignals(True)
+        self.offset_spin.setValue(idx)
+        self.offset_spin.blockSignals(False)
+
+    def _on_spin_changed(self, val):
+        self._anchor = val
+        for vl in self.plot_widget._vlines:
+            vl.setPos(val)
+
+    def get_logic_arr(self):
+        return self._logic_arr
+
+    def get_analog_data(self, ch_idx):
+        return self._analog_data.get(ch_idx)
+
+    def get_anchor(self):
+        return self._anchor
+
+    def get_enabled_probes(self):
+        return [idx for (kind, idx), st in self.channel_state.items()
+                if kind == 'probe' and st['checked']]
+
+    def get_probe_name(self, idx):
+        st = self.channel_state.get(('probe', idx))
+        return st['name'] if st else None
+
+    def get_enabled_analog(self):
+        return [idx for (kind, idx), st in self.channel_state.items()
+                if kind == 'analog' and st['checked']]
+
+    def get_analog_name(self, idx):
+        st = self.channel_state.get(('analog', idx))
+        return st['name'] if st else None
+
+
+# ============================================================================
+# ChannelsPanel
+# ============================================================================
+
+class ChannelsPanel(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._current_tab = None
+        self._probe_checks = {}
+        self._probe_edits = {}
+        self._analog_checks = {}
+        self._analog_edits = {}
+
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(4, 4, 4, 4)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._root.addWidget(self._scroll)
+
+        self._inner = QWidget()
+        self._inner_layout = QVBoxLayout(self._inner)
+        self._inner_layout.setContentsMargins(0, 0, 0, 0)
+        self._scroll.setWidget(self._inner)
+
+    def set_tab(self, tab):
+        self._current_tab = tab
+        self._clear()
+        if tab is None:
+            return
+
+        color_idx = 0
+
+        probe_indices = sorted(
+            idx for (kind, idx) in tab.channel_state if kind == 'probe')
+        if probe_indices:
+            gb = QGroupBox("Логические каналы")
+            v = QVBoxLayout(gb)
+            for idx in probe_indices:
+                st = tab.channel_state[('probe', idx)]
+                row = QHBoxLayout()
+                marker = QLabel()
+                marker.setFixedSize(12, 12)
+                marker.setStyleSheet(
+                    f"background-color: {channel_color(color_idx)}; "
+                    f"border: 1px solid #333;")
+                cb = QCheckBox(f"probe{idx}")
+                cb.setChecked(st['checked'])
+                le = QLineEdit(st['name'])
+                row.addWidget(marker)
+                row.addWidget(cb)
+                row.addWidget(le)
+                v.addLayout(row)
+
+                cb.toggled.connect(
+                    lambda checked, i=idx: self._on_probe_toggled(i, checked))
+                le.textChanged.connect(
+                    lambda text, i=idx: self._on_probe_name_changed(i, text))
+
+                self._probe_checks[idx] = cb
+                self._probe_edits[idx] = le
+                color_idx += 1
+            self._inner_layout.addWidget(gb)
+
+        analog_indices = sorted(
+            idx for (kind, idx) in tab.channel_state if kind == 'analog')
+        if analog_indices:
+            gb = QGroupBox("Аналоговые каналы")
+            v = QVBoxLayout(gb)
+            for idx in analog_indices:
+                st = tab.channel_state[('analog', idx)]
+                row = QHBoxLayout()
+                marker = QLabel()
+                marker.setFixedSize(12, 12)
+                marker.setStyleSheet(
+                    f"background-color: {channel_color(color_idx)}; "
+                    f"border: 1px solid #333;")
+                cb = QCheckBox(f"analog{idx}")
+                cb.setChecked(st['checked'])
+                le = QLineEdit(st['name'])
+                row.addWidget(marker)
+                row.addWidget(cb)
+                row.addWidget(le)
+                v.addLayout(row)
+
+                cb.toggled.connect(
+                    lambda checked, i=idx: self._on_analog_toggled(i, checked))
+                le.textChanged.connect(
+                    lambda text, i=idx: self._on_analog_name_changed(i, text))
+
+                self._analog_checks[idx] = cb
+                self._analog_edits[idx] = le
+                color_idx += 1
+            self._inner_layout.addWidget(gb)
+
+        self._inner_layout.addStretch()
+
+    def _clear(self):
+        self._probe_checks.clear()
+        self._probe_edits.clear()
+        self._analog_checks.clear()
+        self._analog_edits.clear()
+        while self._inner_layout.count():
+            item = self._inner_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+            elif item.layout() is not None:
+                self._clear_layout(item.layout())
+
+    def _clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+            elif item.layout() is not None:
+                self._clear_layout(item.layout())
+
+    def _on_probe_toggled(self, idx, checked):
+        if self._current_tab is not None:
+            st = self._current_tab.channel_state.get(('probe', idx))
+            if st is not None:
+                st['checked'] = checked
+
+    def _on_probe_name_changed(self, idx, text):
+        if self._current_tab is not None:
+            st = self._current_tab.channel_state.get(('probe', idx))
+            if st is not None:
+                st['name'] = text
+
+    def _on_analog_toggled(self, idx, checked):
+        if self._current_tab is not None:
+            st = self._current_tab.channel_state.get(('analog', idx))
+            if st is not None:
+                st['checked'] = checked
+
+    def _on_analog_name_changed(self, idx, text):
+        if self._current_tab is not None:
+            st = self._current_tab.channel_state.get(('analog', idx))
+            if st is not None:
+                st['name'] = text
+
+
+# ============================================================================
+# InputArea
+# ============================================================================
+
+class InputArea(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._files = {}
+        self._on_empty_callback = None
+
+        self.tabs = QTabWidget()
+        self.tabs.setTabsClosable(True)
+        self.tabs.setMovable(True)
+        self.tabs.tabCloseRequested.connect(self._on_close)
+        self.tabs.currentChanged.connect(self._on_current_changed)
+
+        self.channels_panel = ChannelsPanel()
+
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.addWidget(self.tabs)
+        self.splitter.addWidget(self.channels_panel)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([3, 1])
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.splitter)
+
+    def set_on_empty_callback(self, cb):
+        self._on_empty_callback = cb
+
+    def add_file_tab(self, path, meta):
+        if path in self._files:
+            self.tabs.setCurrentWidget(self._files[path])
+            return
+
+        widget = PlotTab(path, meta)
+        self._files[path] = widget
+        self.tabs.addTab(widget, os.path.basename(path))
+        self.tabs.setCurrentWidget(widget)
+        self._refresh_titles()
+        self._on_current_changed(self.tabs.currentIndex())
+
+    def _refresh_titles(self):
+        basenames = {}
+        for p in self._files:
+            basenames.setdefault(os.path.basename(p), []).append(p)
+        for p, w in self._files.items():
+            idx = self.tabs.indexOf(w)
+            if idx < 0:
+                continue
+            base = os.path.basename(p)
+            title = p if len(basenames[base]) > 1 else base
+            self.tabs.setTabText(idx, title)
+            self.tabs.setTabToolTip(idx, p)
+
+    def _on_current_changed(self, index):
+        widget = self.tabs.widget(index)
+        self.channels_panel.set_tab(widget)
+
+    def _on_close(self, index):
+        widget = self.tabs.widget(index)
+        for path, w in list(self._files.items()):
+            if w is widget:
+                del self._files[path]
+                break
+        self.tabs.removeTab(index)
+        self._refresh_titles()
+        self._on_current_changed(self.tabs.currentIndex())
+        if not self._files and self._on_empty_callback:
+            self._on_empty_callback()
+
+    def get_file_tabs(self):
+        return list(self._files.values())
+
+
+# ============================================================================
+# Логика объединения
+# ============================================================================
+
+def merge_and_save(file_tabs, output_path, progress_cb=None):
+    if not file_tabs:
+        raise ValueError("Нет файлов для обработки")
+
+    multiple = len(file_tabs) > 1
+
+    all_probes = []
+    all_analog = []
+    for tab in file_tabs:
+        prefix = f"{os.path.basename(tab.path)}:" if multiple else ""
+        for pidx in sorted(tab.get_enabled_probes()):
+            name = tab.get_probe_name(pidx) or f'probe{pidx}'
+            all_probes.append((tab, pidx, prefix + name))
+        for aidx in sorted(tab.get_enabled_analog()):
+            if tab.get_analog_data(aidx) is not None:
+                name = tab.get_analog_name(aidx) or f'analog{aidx}'
+                all_analog.append((tab, aidx, prefix + name))
+
+    if not all_probes and not all_analog:
+        raise ValueError("Не выбрано ни одного канала для сохранения")
+
+    file_lengths = {}
+    anchors = {}
+    for tab in file_tabs:
+        logic_len = tab.get_logic_arr().shape[0]
+        analog_lens = [len(d) for d in tab._analog_data.values()]
+        max_len = logic_len
+        if analog_lens:
+            max_len = max(max_len, max(analog_lens))
+        file_lengths[tab] = max_len
+        anchors[tab] = tab.get_anchor()
+
+    T0 = min(anchors.values())
+    lefts = {tab: T0 - anchors[tab] for tab in file_tabs}
+    rights = {tab: lefts[tab] + file_lengths[tab] for tab in file_tabs}
+
+    out_start = min(lefts.values())
+    out_end = max(rights.values())
+    total_samples = out_end - out_start
+
+    if total_samples <= 0:
+        raise ValueError("Итоговая длина данных равна 0")
+
+    def to_out_index(p):
+        return p - out_start
+
+    N = len(all_probes)
+    M = len(all_analog)
+    out_unitsize = max(1, (N + 7) // 8)
+
+    out_logic = np.zeros((total_samples, out_unitsize), dtype=np.uint8)
+
+    for k, (tab, probe_idx, name) in enumerate(all_probes):
+        if progress_cb:
+            progress_cb(k, N + M)
+        arr = tab.get_logic_arr()
+        if arr.shape[0] == 0:
+            continue
+        bit_index = probe_idx - 1
+        src_col = bit_index // 8
+        src_bit = bit_index % 8
+        if src_col >= arr.shape[1]:
+            continue
+
+        base = to_out_index(lefts[tab])
+        n_copy = arr.shape[0]
+        dst_start = base
+        src_start = max(0, -dst_start)
+        src_end = min(n_copy, total_samples - dst_start)
+        if src_end <= src_start:
+            continue
+        dst_start += src_start
+        dst_end = dst_start + (src_end - src_start)
+
+        src_slice = arr[src_start:src_end, src_col]
+        bits = (src_slice >> src_bit) & 1
+        out_col = k // 8
+        out_bit = k % 8
+        out_logic[dst_start:dst_end, out_col] |= (bits << out_bit).astype(np.uint8)
+
+    out_analog = {}
+    for ch_num, (tab, aidx, name) in enumerate(all_analog, 1):
+        if progress_cb:
+            progress_cb(N + ch_num - 1, N + M)
+        arr = tab.get_analog_data(aidx)
+        if arr is None:
+            continue
+        base = to_out_index(lefts[tab])
+        n_copy = len(arr)
+        dst_start = base
+        src_start = max(0, -dst_start)
+        src_end = min(n_copy, total_samples - dst_start)
+        if src_end <= src_start:
+            continue
+        dst_start += src_start
+        result = np.zeros(total_samples, dtype=np.float32)
+        result[dst_start:dst_start + (src_end - src_start)] = arr[src_start:src_end]
+        out_analog[ch_num] = result.tolist()
+
+    if progress_cb:
+        progress_cb(N + M, N + M)
+
+    samplerate = file_tabs[0].meta['samplerate_hz']
+    write_srzip(
+        output_path,
+        out_logic.tobytes() if N > 0 else b'',
+        out_unitsize,
+        [name for _, _, name in all_probes],
+        [name for _, _, name in all_analog],
+        out_analog,
+        samplerate,
+    )
+
+
+# ============================================================================
+# MainWindow
+# ============================================================================
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("SRZIP Signal Combiner")
+        self.resize(1200, 800)
+
+        self.expected_samplerate = None
+
+        self.input_area = InputArea()
+        self.input_area.set_on_empty_callback(self._on_input_empty)
+        self.setCentralWidget(self.input_area)
+
+        self._build_top_panel()
+
+    def _build_top_panel(self):
+        tb = QToolBar("Основная")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+
+        open_act = tb.addAction("📂 Открыть файлы...")
+        open_act.triggered.connect(self.open_files_dialog)
+
+        tb.addSeparator()
+
+        tb.addWidget(QLabel(" Выходной файл: "))
+        self.output_edit = QLineEdit()
+        self.output_edit.setPlaceholderText("output.srzip")
+        self.output_edit.setMinimumWidth(300)
+        tb.addWidget(self.output_edit)
+
+        browse_btn = QPushButton("Обзор...")
+        browse_btn.clicked.connect(self._browse_output)
+        tb.addWidget(browse_btn)
+
+        tb.addSeparator()
+
+        self.process_btn = QPushButton("⚙ Обработать и сохранить")
+        self.process_btn.clicked.connect(self.process_and_save)
+        tb.addWidget(self.process_btn)
+
+        tb.addSeparator()
+
+        self.sr_label = QLabel(" Частота: — ")
+        tb.addWidget(self.sr_label)
+
+        self.progress = QProgressBar()
+        self.progress.setVisible(False)
+        self.progress.setMaximumWidth(200)
+        tb.addWidget(self.progress)
+
+    def _browse_output(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить как", "output.srzip",
+            "SRZIP files (*.srzip *.sr)"
+        )
+        if path:
+            self.output_edit.setText(path)
+
+    def open_files_dialog(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Выбрать .srzip файлы", "",
+            "SRZIP files (*.srzip *.sr);;Все файлы (*)"
+        )
+        if paths:
+            self.open_files(paths)
+
+    def open_files(self, paths):
+        for path in paths:
+            try:
+                meta = read_metadata(path)
+            except Exception as e:
+                QMessageBox.critical(self, "Ошибка",
+                    f"Не удалось прочитать {path}:\n{e}")
+                continue
+
+            sr = meta['samplerate_hz']
+            if sr is None or sr <= 0:
+                QMessageBox.warning(self, "Ошибка",
+                    f"Не удалось определить частоту дискретизации в:\n{path}")
+                continue
+
+            if self.expected_samplerate is None:
+                self.expected_samplerate = sr
+                self.sr_label.setText(f" Частота: {sr:.0f} Гц ")
+            elif abs(sr - self.expected_samplerate) > 1e-6 * max(1.0, self.expected_samplerate):
+                QMessageBox.warning(self, "Несовпадение частоты",
+                    f"Файл:\n{path}\n\n"
+                    f"имеет частоту {sr:.0f} Гц,\n"
+                    f"ожидается {self.expected_samplerate:.0f} Гц.\n\n"
+                    "Файл не будет открыт.")
+                continue
+
+            self.input_area.add_file_tab(path, meta)
+
+    def _on_input_empty(self):
+        self.expected_samplerate = None
+        self.sr_label.setText(" Частота: — ")
+
+    def process_and_save(self):
+        file_tabs = self.input_area.get_file_tabs()
+        if not file_tabs:
+            QMessageBox.warning(self, "Ошибка", "Нет открытых файлов")
+            return
+
+        output_path = self.output_edit.text().strip()
+        if not output_path:
+            QMessageBox.warning(self, "Ошибка", "Укажите путь выходного файла")
+            return
+
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.process_btn.setEnabled(False)
+        QApplication.setOverrideCursor(QCursor(Qt.WaitCursor))
+
+        def progress_cb(cur, total):
+            if total > 0:
+                self.progress.setValue(int(cur * 100 / total))
+                QApplication.processEvents()
+
+        try:
+            merge_and_save(file_tabs, output_path, progress_cb)
+        except Exception as e:
+            self.progress.setVisible(False)
+            self.process_btn.setEnabled(True)
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Ошибка обработки", str(e))
+            return
+
+        self.progress.setVisible(False)
+        self.process_btn.setEnabled(True)
+        QApplication.restoreOverrideCursor()
+        QMessageBox.information(self, "Готово",
+            f"Файл успешно сохранён:\n{output_path}")
+
+
+# ============================================================================
+# Точка входа
+# ============================================================================
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("SRZIP Signal Combiner")
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == '__main__':
+    main()
