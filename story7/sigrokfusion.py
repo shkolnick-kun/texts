@@ -25,11 +25,10 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QFileDialog, QMessageBox, QLabel, QSpinBox,
     QFormLayout, QGroupBox, QCheckBox, QLineEdit, QProgressBar,
-    QSplitter, QScrollArea, QFrame, QToolBar,
+    QSplitter, QScrollArea, QFrame, QToolBar, QAction, QStyle
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QTimer
-from PyQt5.QtGui import QCursor
-
+from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QSettings
+from PyQt5.QtGui import QCursor, QKeySequence
 
 # ============================================================================
 # Генерация палитры (золотое сечение по оттенку)
@@ -934,6 +933,7 @@ class MainWindow(QMainWindow):
         self.resize(1200, 800)
 
         self.expected_samplerate = None
+        self._session_path = None
 
         self.input_area = InputArea()
         self.input_area.set_on_empty_callback(self._on_input_empty)
@@ -942,27 +942,96 @@ class MainWindow(QMainWindow):
         self._build_top_panel()
 
     def _build_top_panel(self):
+        # --- Меню "Файл" ---
+        menubar = self.menuBar()
+        file_menu = menubar.addMenu("&Файл")
+
+        new_act = QAction(self.style().standardIcon(QStyle.SP_FileIcon),
+                          "Создать", self)
+        new_act.setShortcut(QKeySequence.New)
+        new_act.triggered.connect(self.new_session)
+        file_menu.addAction(new_act)
+
+        open_act = QAction(self.style().standardIcon(QStyle.SP_DirOpenIcon),
+                           "Открыть", self)
+        open_act.setShortcut(QKeySequence.Open)
+        open_act.triggered.connect(self.load_session_dialog)
+        file_menu.addAction(open_act)
+
+        save_act = QAction(self.style().standardIcon(QStyle.SP_DialogSaveButton),
+                           "Сохранить", self)
+        save_act.setShortcut(QKeySequence.Save)
+        save_act.triggered.connect(self.save_session)
+        file_menu.addAction(save_act)
+
+        save_as_act = QAction(self.style().standardIcon(QStyle.SP_DialogSaveButton),
+                              "Сохранить как...", self)
+        save_as_act.setShortcut(QKeySequence.SaveAs)
+        save_as_act.triggered.connect(self.save_session_as)
+        file_menu.addAction(save_as_act)
+
+        file_menu.addSeparator()
+
+        import_act = QAction(self.style().standardIcon(QStyle.SP_ArrowDown),
+                             "Импорт данных", self)
+        import_act.setShortcut(QKeySequence("Ctrl+I"))
+        import_act.triggered.connect(self.open_files_dialog)
+        file_menu.addAction(import_act)
+
+        export_act = QAction(self.style().standardIcon(QStyle.SP_ArrowUp),
+                             "Экспорт данных", self)
+        export_act.setShortcut(QKeySequence("Ctrl+E"))
+        export_act.triggered.connect(self.process_and_save)
+        file_menu.addAction(export_act)
+
+        file_menu.addSeparator()
+
+        quit_act = QAction(self.style().standardIcon(QStyle.SP_DialogCloseButton),
+                           "Выход", self)
+        quit_act.setShortcut(QKeySequence.Quit)
+        quit_act.triggered.connect(self.close)
+        file_menu.addAction(quit_act)
+
+        # --- Тулбар со стандартными иконками ---
         tb = QToolBar("Основная")
         tb.setMovable(False)
+        tb.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self.addToolBar(tb)
 
-        open_act = tb.addAction("📂 Открыть файлы...")
-        open_act.triggered.connect(self.open_files_dialog)
+        new_tb = QAction(self.style().standardIcon(QStyle.SP_FileIcon),
+                         "Создать", self)
+        new_tb.setToolTip("Создать (Ctrl+N)")
+        new_tb.triggered.connect(self.new_session)
+        tb.addAction(new_tb)
+
+        open_tb = QAction(self.style().standardIcon(QStyle.SP_DirOpenIcon),
+                          "Открыть", self)
+        open_tb.setToolTip("Открыть сессию (Ctrl+O)")
+        open_tb.triggered.connect(self.load_session_dialog)
+        tb.addAction(open_tb)
 
         tb.addSeparator()
 
-        self.process_act = tb.addAction("⚙ Обработать и сохранить")
-        self.process_act.triggered.connect(self.process_and_save)
+        import_tb = QAction(self.style().standardIcon(QStyle.SP_ArrowDown),
+                            "Импорт данных", self)
+        import_tb.setToolTip("Импорт данных (Ctrl+I)")
+        import_tb.triggered.connect(self.open_files_dialog)
+        tb.addAction(import_tb)
+
+        export_tb = QAction(self.style().standardIcon(QStyle.SP_ArrowUp),
+                            "Экспорт данных", self)
+        export_tb.setToolTip("Экспорт данных (Ctrl+E)")
+        export_tb.triggered.connect(self.process_and_save)
+        tb.addAction(export_tb)
+        self.process_act = export_tb  # для блокировки на время экспорта
 
         tb.addSeparator()
-
-        self.sr_label = QLabel(" Частота: — ")
-        tb.addWidget(self.sr_label)
 
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         self.progress.setMaximumWidth(200)
         tb.addWidget(self.progress)
+
 
     def open_files_dialog(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -989,7 +1058,6 @@ class MainWindow(QMainWindow):
 
             if self.expected_samplerate is None:
                 self.expected_samplerate = sr
-                self.sr_label.setText(f" Частота: {sr:.0f} Гц ")
             elif abs(sr - self.expected_samplerate) > 1e-6 * max(1.0, self.expected_samplerate):
                 QMessageBox.warning(self, "Несовпадение частоты",
                     f"Файл:\n{path}\n\n"
@@ -1002,7 +1070,156 @@ class MainWindow(QMainWindow):
 
     def _on_input_empty(self):
         self.expected_samplerate = None
-        self.sr_label.setText(" Частота: — ")
+
+    def new_session(self):
+        # закрываем все вкладки
+        while self.input_area.tabs.count() > 0:
+            self.input_area._on_close(0)
+        self.expected_samplerate = None
+        self._session_path = None
+
+    # ---------- Сохранение / загрузка сессии ----------
+
+    def _collect_session(self):
+        files = []
+        for tab in self.input_area.get_file_tabs():
+            probes = []
+            for (kind, idx), st in sorted(tab.channel_state.items()):
+                if kind == 'probe':
+                    probes.append({
+                        'index': idx,
+                        'checked': st['checked'],
+                        'name': st['name'],
+                    })
+            analog = []
+            for (kind, idx), st in sorted(tab.channel_state.items()):
+                if kind == 'analog':
+                    analog.append({
+                        'index': idx,
+                        'checked': st['checked'],
+                        'name': st['name'],
+                    })
+            files.append({
+                'path': tab.path,
+                'anchor': tab.get_anchor(),
+                'probes': probes,
+                'analog': analog,
+            })
+        return {
+            'version': 1,
+            'samplerate_hz': self.expected_samplerate,
+            'files': files,
+        }
+
+    def _apply_session(self, data):
+        # очищаем текущее состояние
+        while self.input_area.tabs.count() > 0:
+            self.input_area._on_close(0)
+        self.expected_samplerate = None
+
+        for fdesc in data.get('files', []):
+            path = fdesc.get('path')
+            if not path or not os.path.exists(path):
+                print(f"[session] файл не найден: {path}")
+                continue
+            try:
+                meta = read_metadata(path)
+            except Exception as e:
+                print(f"[session] не удалось прочитать {path}: {e}")
+                continue
+
+            sr = meta['samplerate_hz']
+            if sr is None or sr <= 0:
+                continue
+            if self.expected_samplerate is None:
+                self.expected_samplerate = sr
+            elif abs(sr - self.expected_samplerate) > 1e-6 * max(1.0, self.expected_samplerate):
+                continue
+
+            self.input_area.add_file_tab(path, meta)
+
+            # находим созданную вкладку
+            tab = None
+            for t in self.input_area.get_file_tabs():
+                if t.path == path:
+                    tab = t
+                    break
+            if tab is None:
+                continue
+
+            # применяем настройки каналов
+            for p in fdesc.get('probes', []):
+                idx = p.get('index')
+                st = tab.channel_state.get(('probe', idx))
+                if st is not None:
+                    st['checked'] = bool(p.get('checked', True))
+                    st['name'] = p.get('name', st['name'])
+            for a in fdesc.get('analog', []):
+                idx = a.get('index')
+                st = tab.channel_state.get(('analog', idx))
+                if st is not None:
+                    st['checked'] = bool(a.get('checked', True))
+                    st['name'] = a.get('name', st['name'])
+
+            # якорь
+            if 'anchor' in fdesc:
+                tab._anchor = int(fdesc['anchor'])
+                tab.offset_spin.blockSignals(True)
+                tab.offset_spin.setValue(tab._anchor)
+                tab.offset_spin.blockSignals(False)
+                for vl in tab.plot_widget._vlines:
+                    vl.setPos(tab._anchor)
+
+        # обновляем панель каналов для текущей вкладки
+        self.input_area._on_current_changed(self.input_area.tabs.currentIndex())
+
+    def save_session(self):
+        if self._session_path:
+            self._write_session(self._session_path)
+        else:
+            self.save_session_as()
+
+    def save_session_as(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить сессию", "session.srzipset",
+            "SRZIP Session (*.srzipset *.json);;Все файлы (*)"
+        )
+        if not path:
+            return
+        self._session_path = path
+        self._write_session(path)
+
+    def _write_session(self, path):
+        import json
+        try:
+            data = self._collect_session()
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка сохранения сессии", str(e))
+            return
+        QMessageBox.information(self, "Готово",
+            f"Сессия сохранена:\n{path}")
+
+    def load_session_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Загрузить сессию", "",
+            "SRZIP Session (*.srzipset *.json);;Все файлы (*)"
+        )
+        if not path:
+            return
+        self.load_session(path)
+
+    def load_session(self, path):
+        import json
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка загрузки сессии", str(e))
+            return
+        self._session_path = path
+        self._apply_session(data)
 
     def process_and_save(self):
         file_tabs = self.input_area.get_file_tabs()
@@ -1011,7 +1228,7 @@ class MainWindow(QMainWindow):
             return
 
         output_path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить как", "output.srzip",
+            self, "Экспорт", "output.srzip",
             "SRZIP files (*.srzip *.sr)"
         )
         if not output_path:
