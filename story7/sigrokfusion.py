@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SRZIP Signal Combiner — объединение нескольких файлов Sigrok/PulseView (.srzip)
-с выравниванием по времени по якорю (точке склейки).
+SRZIP Signal Combiner — merge several Sigrok/PulseView (.srzip) files
+with time alignment by an anchor (splice point).
 
-Автор: anonimous <shkolnick.kun@gmail.com>
+Author: anonimous <shkolnick.kun@gmail.com>
 
-Лиценизия: AGPLv3
+License: AGPLv3
 
-Требует: Python 3, PyQt5, numpy, pyqtgraph.
+Requires: Python 3, PyQt5, numpy, pyqtgraph.
 """
 
 import sys
@@ -23,18 +23,30 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QFileDialog, QMessageBox, QLabel, QSpinBox,
-    QFormLayout, QGroupBox, QCheckBox, QLineEdit, QProgressBar,
-    QSplitter, QScrollArea, QFrame, QToolBar, QAction, QStyle
+    QFormLayout, QFileDialog, QMessageBox, QLabel, QSpinBox, QGroupBox,
+    QCheckBox, QLineEdit, QProgressBar, QSplitter, QScrollArea, QFrame,
+    QToolBar, QAction, QStyle
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QSettings
 from PyQt5.QtGui import QCursor, QKeySequence
 
+
 # ============================================================================
-# Генерация палитры (золотое сечение по оттенку)
+# Palette generation (golden ratio hue stepping)
 # ============================================================================
 
 def channel_color(index: int) -> str:
+    """Return a hex color for a channel by its index.
+
+    Uses the golden ratio to distribute hues evenly and avoid adjacent
+    channels having similar colors.
+
+    Args:
+        index: Zero-based channel index.
+
+    Returns:
+        Color as a ``#rrggbb`` string.
+    """
     h = (index * 0.618033988749895) % 1.0
     r, g, b = colorsys.hsv_to_rgb(h, 0.7, 0.9)
     return f'#{int(r * 255):02x}{int(g * 255):02x}{int(b * 255):02x}'
@@ -45,6 +57,17 @@ def channel_color(index: int) -> str:
 # ============================================================================
 
 def parse_samplerate(s: str):
+    """Parse a samplerate string into a floating-point value in Hz.
+
+    Accepts values such as ``"1 MHz"``, ``"500k"``, ``"1000 Hz"`` or a plain
+    number. Returns ``None`` if the string cannot be parsed.
+
+    Args:
+        s: Samplerate string from the metadata file.
+
+    Returns:
+        Samplerate in Hz as ``float``, or ``None`` on failure.
+    """
     if not s:
         return None
     s = s.strip().lower()
@@ -61,6 +84,32 @@ def parse_samplerate(s: str):
 
 
 def read_metadata(path: str) -> dict:
+    """Read the ``metadata`` entry of an SRZIP file and parse it.
+
+    Parses ``[section]`` blocks and ``key=value`` pairs, extracts probe and
+    analog channel names, normalizes probe numbering to start at 1, and maps
+    analog channel keys to the global analog file indices used in the archive.
+
+    Args:
+        path: Path to the ``.srzip`` file.
+
+    Returns:
+        A dictionary with keys:
+
+        - ``sections``: raw parsed sections;
+        - ``samplerate_hz``: samplerate in Hz or ``None``;
+        - ``total_probes``: declared number of logic probes;
+        - ``unitsize``: bytes per logic sample;
+        - ``capturefile``: capture file base name;
+        - ``probes``: mapping ``probe_index -> name``;
+        - ``analog``: mapping ``analog_index -> name``;
+        - ``analog_map``: mapping analog key to global file index;
+        - ``total_analog``: number of analog channels;
+        - ``raw_dev``: raw ``[device 1]`` dictionary.
+
+    Raises:
+        ValueError: If the archive has no ``metadata`` entry.
+    """
     with zipfile.ZipFile(path, 'r') as zf:
         if 'metadata' not in zf.namelist():
             raise ValueError(f"Файл {path} не содержит metadata")
@@ -136,6 +185,19 @@ def read_metadata(path: str) -> dict:
 
 
 def read_logic_data(path: str, meta: dict) -> bytes:
+    """Read raw logic sample bytes from an SRZIP archive.
+
+    Supports chunked capture files (``logic-1-1``, ``logic-1-2``, ...),
+    a single ``logic-1`` entry, and a custom capture file name from metadata.
+
+    Args:
+        path: Path to the ``.srzip`` file.
+        meta: Metadata dictionary as returned by :func:`read_metadata`.
+
+    Returns:
+        Concatenated raw logic bytes, or an empty ``bytes`` object if no
+        logic data is found.
+    """
     with zipfile.ZipFile(path, 'r') as zf:
         names = zf.namelist()
         cap = meta['capturefile']
@@ -168,6 +230,19 @@ def read_logic_data(path: str, meta: dict) -> bytes:
 
 
 def read_analog_data(path: str, global_idx: int):
+    """Read one analog channel from an SRZIP archive.
+
+    Analog samples are stored as little-endian 32-bit floats, possibly split
+    into multiple chunks named ``analog-1-<global_idx>-<chunk>``.
+
+    Args:
+        path: Path to the ``.srzip`` file.
+        global_idx: Global analog channel index used in archive entry names.
+
+    Returns:
+        A one-dimensional ``numpy.ndarray`` of ``float32`` samples, or
+        ``None`` if no chunks for the channel are found.
+    """
     with zipfile.ZipFile(path, 'r') as zf:
         names = zf.namelist()
         chunks = []
@@ -185,6 +260,20 @@ def read_analog_data(path: str, global_idx: int):
 
 def write_srzip(path, logic_bytes, unitsize, probe_names,
                 analog_names, analog_data, samplerate_hz):
+    """Write a merged SRZIP archive.
+
+    Args:
+        path: Output ``.srzip`` file path.
+        logic_bytes: Raw logic samples as ``bytes`` (empty if no logic).
+        unitsize: Bytes per logic sample.
+        probe_names: List of logic probe names.
+        analog_names: List of analog channel names.
+        analog_data: Mapping ``channel_number (1-based) -> list[float]``.
+        samplerate_hz: Samplerate in Hz.
+
+    Returns:
+        ``None``.
+    """
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_STORED) as zf:
         zf.writestr('version', '2')
 
@@ -226,18 +315,30 @@ def write_srzip(path, logic_bytes, unitsize, probe_names,
 
 
 # ============================================================================
-# SignalPlotWidget — фиксированная высота графиков + вертикальная прокрутка
+# SignalPlotWidget — fixed-height plots + vertical scrolling
 # ============================================================================
 
 class SignalPlotWidget(QWidget):
+    """Plot widget displaying logic and analog channels in a scrollable area.
+
+    Each channel is rendered in its own ``PlotItem`` with a fixed row height.
+    X axes of all plots are linked to the master (first) plot, and only the
+    bottom plot shows X tick labels. Vertical scrolling is provided by a
+    ``QScrollArea``.
+
+    Signals:
+        sample_selected (int): Emitted when the user clicks a plot; carries
+            the sample index under the cursor.
+    """
+
     sample_selected = pyqtSignal(int)
 
     MAX_TOTAL_POINTS = 200_000
     LEFT_AXIS_WIDTH = 70
-    ROW_HEIGHT = 140            # px на один график
-    ROW_SPACING = 10            # px между графиками
-    BOTTOM_AXIS_HEIGHT = 60     # высота нижней оси с подписями
-    BOTTOM_AXIS_THIN = 10       # высота нижней оси без подписей (у верхних)
+    ROW_HEIGHT = 140            # px per plot
+    ROW_SPACING = 10            # px between plots
+    BOTTOM_AXIS_HEIGHT = 60     # extra height for bottom axis with labels
+    BOTTOM_AXIS_THIN = 10       # bottom axis height without labels (upper plots)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -263,6 +364,7 @@ class SignalPlotWidget(QWidget):
         self.glw.scene().sigMouseClicked.connect(self._on_click)
 
     def _on_click(self, event):
+        """Handle mouse clicks on plots and emit the selected sample index."""
         if event.button() != Qt.LeftButton:
             return
         pos = event.scenePos()
@@ -277,16 +379,19 @@ class SignalPlotWidget(QWidget):
                 return
 
     def _set_vline(self, idx):
+        """Move the vertical cursor line in all plots to ``idx``."""
         for vl in self._vlines:
             vl.setPos(idx)
 
     def _on_master_x_changed(self, vb, x_range):
+        """Schedule a visible-range redraw when the master X range changes."""
         if self._redraw_pending:
             return
         self._redraw_pending = True
         QTimer.singleShot(0, lambda: self._do_redraw(x_range))
 
     def _do_redraw(self, x_range):
+        """Execute a pending redraw for the given X range."""
         self._redraw_pending = False
         x0, x1 = x_range
         if x1 <= x0:
@@ -294,6 +399,12 @@ class SignalPlotWidget(QWidget):
         self._redraw_visible(x0, x1)
 
     def _redraw_visible(self, x0, x1):
+        """Downsample and redraw the visible portion of every curve.
+
+        Args:
+            x0: Left visible sample index.
+            x1: Right visible sample index.
+        """
         n_vis = int(x1 - x0) + 1
         n_series = len(self._series)
         if n_vis <= 0 or n_series == 0:
@@ -314,6 +425,18 @@ class SignalPlotWidget(QWidget):
             item.setData(xs, ys)
 
     def set_data(self, logic_arr, analog_dict, probes, analog_names):
+        """Build plots for the given logic and analog data.
+
+        Args:
+            logic_arr: ``numpy`` array of shape ``(n_samples, unitsize)``
+                with raw logic bytes.
+            analog_dict: Mapping ``analog_index -> numpy.ndarray`` of samples.
+            probes: Mapping ``probe_index -> name``.
+            analog_names: Mapping ``analog_index -> name``.
+
+        Returns:
+            ``None``.
+        """
         self.glw.clear()
         self._plots = []
         self._curves = []
@@ -379,7 +502,7 @@ class SignalPlotWidget(QWidget):
             pi.showGrid(x=True, y=True, alpha=0.3)
             pi.setYRange(ch['ymin'], ch['ymax'], padding=0)
 
-            # ось X — на каждом графике; подписи только у нижнего
+            # X axis on every plot; labels only on the bottom one
             pi.showAxis('bottom', True)
             if i == n_ch - 1:
                 pi.setLabel('bottom', 'Сэмпл')
@@ -389,11 +512,11 @@ class SignalPlotWidget(QWidget):
                 pi.getAxis('bottom').setStyle(showValues=False)
                 pi.getAxis('bottom').setHeight(self.BOTTOM_AXIS_THIN)
 
-            # ось Y — без подписи, фиксированная ширина
+            # Y axis without label, fixed width
             pi.showAxis('left', True)
             pi.getAxis('left').setWidth(self.LEFT_AXIS_WIDTH)
 
-            # высота строки задаётся в layout, а не у PlotItem
+            # Row height is set in the layout, not on the PlotItem
             row_h = self.ROW_HEIGHT
             if i == n_ch - 1:
                 row_h += self.BOTTOM_AXIS_HEIGHT
@@ -419,10 +542,10 @@ class SignalPlotWidget(QWidget):
                 'is_logic': ch['is_logic'],
             })
 
-        # промежутки между графиками
+        # Spacing between plots
         self.glw.ci.layout.setSpacing(self.ROW_SPACING)
 
-        # фиксированная высота контента + запас под нижнюю ось и поля
+        # Fixed content height + margin for the bottom axis and padding
         total_h = ((n_ch - 1) * self.ROW_HEIGHT
                    + (self.ROW_HEIGHT + self.BOTTOM_AXIS_HEIGHT)
                    + max(0, n_ch - 1) * self.ROW_SPACING
@@ -455,6 +578,13 @@ class SignalPlotWidget(QWidget):
 # ============================================================================
 
 class PlotTab(QWidget):
+    """One tab representing a single opened SRZIP file.
+
+    Holds parsed metadata, raw logic/analog data, per-channel state
+    (enabled flag and editable name), and the anchor sample used for
+    alignment during export.
+    """
+
     def __init__(self, path, meta, parent=None):
         super().__init__(parent)
         self.path = path
@@ -479,6 +609,7 @@ class PlotTab(QWidget):
         self._load_data()
 
     def _setup_ui(self):
+        """Create the tab UI: info label, plot widget, and anchor spinbox."""
         root = QVBoxLayout(self)
 
         info = QLabel(
@@ -508,6 +639,7 @@ class PlotTab(QWidget):
         root.addLayout(form)
 
     def _load_data(self):
+        """Read logic and analog data from the file and pass it to the plot."""
         print(f"\n=== Загрузка {self.path} ===")
         print(f"[_load_data] probes={sorted(self.meta['probes'].keys())}")
         print(f"[_load_data] analog={sorted(self.meta['analog'].keys())}")
@@ -546,38 +678,47 @@ class PlotTab(QWidget):
             self.meta['probes'], self.meta['analog'])
 
     def _on_sample_selected(self, idx):
+        """Update the anchor when the user clicks a plot."""
         self._anchor = idx
         self.offset_spin.blockSignals(True)
         self.offset_spin.setValue(idx)
         self.offset_spin.blockSignals(False)
 
     def _on_spin_changed(self, val):
+        """Update the anchor and cursor line when the spinbox changes."""
         self._anchor = val
         for vl in self.plot_widget._vlines:
             vl.setPos(val)
 
     def get_logic_arr(self):
+        """Return the raw logic array ``(n_samples, unitsize)``."""
         return self._logic_arr
 
     def get_analog_data(self, ch_idx):
+        """Return analog samples for channel ``ch_idx`` or ``None``."""
         return self._analog_data.get(ch_idx)
 
     def get_anchor(self):
+        """Return the current anchor sample index."""
         return self._anchor
 
     def get_enabled_probes(self):
+        """Return a list of enabled logic probe indices."""
         return [idx for (kind, idx), st in self.channel_state.items()
                 if kind == 'probe' and st['checked']]
 
     def get_probe_name(self, idx):
+        """Return the (possibly renamed) name of logic probe ``idx``."""
         st = self.channel_state.get(('probe', idx))
         return st['name'] if st else None
 
     def get_enabled_analog(self):
+        """Return a list of enabled analog channel indices."""
         return [idx for (kind, idx), st in self.channel_state.items()
                 if kind == 'analog' and st['checked']]
 
     def get_analog_name(self, idx):
+        """Return the (possibly renamed) name of analog channel ``idx``."""
         st = self.channel_state.get(('analog', idx))
         return st['name'] if st else None
 
@@ -587,6 +728,12 @@ class PlotTab(QWidget):
 # ============================================================================
 
 class ChannelsPanel(QWidget):
+    """Side panel showing per-channel checkboxes and editable names.
+
+    Reflects and updates ``channel_state`` of the currently selected
+    :class:`PlotTab`.
+    """
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._current_tab = None
@@ -609,6 +756,11 @@ class ChannelsPanel(QWidget):
         self._scroll.setWidget(self._inner)
 
     def set_tab(self, tab):
+        """Bind the panel to ``tab`` and rebuild its widgets.
+
+        Args:
+            tab: A :class:`PlotTab` instance or ``None``.
+        """
         self._current_tab = tab
         self._clear()
         if tab is None:
@@ -681,6 +833,7 @@ class ChannelsPanel(QWidget):
         self._inner_layout.addStretch()
 
     def _clear(self):
+        """Remove all widgets from the panel."""
         self._probe_checks.clear()
         self._probe_edits.clear()
         self._analog_checks.clear()
@@ -694,6 +847,7 @@ class ChannelsPanel(QWidget):
                 self._clear_layout(item.layout())
 
     def _clear_layout(self, layout):
+        """Recursively delete widgets and sub-layouts."""
         while layout.count():
             item = layout.takeAt(0)
             w = item.widget()
@@ -703,24 +857,28 @@ class ChannelsPanel(QWidget):
                 self._clear_layout(item.layout())
 
     def _on_probe_toggled(self, idx, checked):
+        """Sync logic probe enabled state to ``channel_state``."""
         if self._current_tab is not None:
             st = self._current_tab.channel_state.get(('probe', idx))
             if st is not None:
                 st['checked'] = checked
 
     def _on_probe_name_changed(self, idx, text):
+        """Sync logic probe name to ``channel_state``."""
         if self._current_tab is not None:
             st = self._current_tab.channel_state.get(('probe', idx))
             if st is not None:
                 st['name'] = text
 
     def _on_analog_toggled(self, idx, checked):
+        """Sync analog channel enabled state to ``channel_state``."""
         if self._current_tab is not None:
             st = self._current_tab.channel_state.get(('analog', idx))
             if st is not None:
                 st['checked'] = checked
 
     def _on_analog_name_changed(self, idx, text):
+        """Sync analog channel name to ``channel_state``."""
         if self._current_tab is not None:
             st = self._current_tab.channel_state.get(('analog', idx))
             if st is not None:
@@ -732,6 +890,8 @@ class ChannelsPanel(QWidget):
 # ============================================================================
 
 class InputArea(QWidget):
+    """Central widget combining the file tab bar and the channels panel."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._files = {}
@@ -757,9 +917,16 @@ class InputArea(QWidget):
         layout.addWidget(self.splitter)
 
     def set_on_empty_callback(self, cb):
+        """Set a callback invoked when the last tab is closed."""
         self._on_empty_callback = cb
 
     def add_file_tab(self, path, meta):
+        """Open a file in a new tab or focus an existing one.
+
+        Args:
+            path: File path (used as the unique key).
+            meta: Parsed metadata dictionary.
+        """
         if path in self._files:
             self.tabs.setCurrentWidget(self._files[path])
             return
@@ -772,6 +939,7 @@ class InputArea(QWidget):
         self._on_current_changed(self.tabs.currentIndex())
 
     def _refresh_titles(self):
+        """Update tab titles; use full paths if basenames collide."""
         basenames = {}
         for p in self._files:
             basenames.setdefault(os.path.basename(p), []).append(p)
@@ -785,10 +953,12 @@ class InputArea(QWidget):
             self.tabs.setTabToolTip(idx, p)
 
     def _on_current_changed(self, index):
+        """Update the channels panel when the active tab changes."""
         widget = self.tabs.widget(index)
         self.channels_panel.set_tab(widget)
 
     def _on_close(self, index):
+        """Close a tab and notify if no files remain."""
         widget = self.tabs.widget(index)
         for path, w in list(self._files.items()):
             if w is widget:
@@ -801,14 +971,35 @@ class InputArea(QWidget):
             self._on_empty_callback()
 
     def get_file_tabs(self):
+        """Return a list of all open :class:`PlotTab` instances."""
         return list(self._files.values())
 
 
 # ============================================================================
-# Логика объединения
+# Merge logic
 # ============================================================================
 
 def merge_and_save(file_tabs, output_path, progress_cb=None):
+    """Merge enabled channels from all tabs and write an SRZIP file.
+
+    Files are aligned by their anchors: the earliest anchor becomes time
+    zero, and each file's data is placed at ``T0 - anchor``. Logic channels
+    are packed into a new byte layout; analog channels are zero-padded to
+    the total length.
+
+    Args:
+        file_tabs: List of :class:`PlotTab` instances.
+        output_path: Destination ``.srzip`` file path.
+        progress_cb: Optional callable ``(current, total)`` invoked as
+            channels are processed.
+
+    Returns:
+        ``None``.
+
+    Raises:
+        ValueError: If there are no files, no enabled channels, or the
+            resulting length is zero.
+    """
     if not file_tabs:
         raise ValueError("Нет файлов для обработки")
 
@@ -927,6 +1118,12 @@ def merge_and_save(file_tabs, output_path, progress_cb=None):
 # ============================================================================
 
 class MainWindow(QMainWindow):
+    """Application main window.
+
+    Manages the toolbar, File menu, session (de)serialization, and the
+    export workflow. The last export path is persisted via ``QSettings``.
+    """
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SRZIP Signal Combiner")
@@ -935,6 +1132,10 @@ class MainWindow(QMainWindow):
         self.expected_samplerate = None
         self._session_path = None
 
+        self._settings = QSettings("SRZIP", "SignalCombiner")
+        self._last_export_path = self._settings.value(
+            "last_export_path", "", type=str)
+
         self.input_area = InputArea()
         self.input_area.set_on_empty_callback(self._on_input_empty)
         self.setCentralWidget(self.input_area)
@@ -942,7 +1143,8 @@ class MainWindow(QMainWindow):
         self._build_top_panel()
 
     def _build_top_panel(self):
-        # --- Меню "Файл" ---
+        """Create the File menu, toolbar, and status-bar progress bar."""
+        # --- File menu ---
         menubar = self.menuBar()
         file_menu = menubar.addMenu("&Файл")
 
@@ -992,7 +1194,7 @@ class MainWindow(QMainWindow):
         quit_act.triggered.connect(self.close)
         file_menu.addAction(quit_act)
 
-        # --- Тулбар со стандартными иконками ---
+        # --- Toolbar with standard icons ---
         tb = QToolBar("Основная")
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonIconOnly)
@@ -1010,6 +1212,12 @@ class MainWindow(QMainWindow):
         open_tb.triggered.connect(self.load_session_dialog)
         tb.addAction(open_tb)
 
+        save_tb = QAction(self.style().standardIcon(QStyle.SP_DialogSaveButton),
+                          "Сохранить", self)
+        save_tb.setToolTip("Сохранить сессию (Ctrl+S)")
+        save_tb.triggered.connect(self.save_session)
+        tb.addAction(save_tb)
+
         tb.addSeparator()
 
         import_tb = QAction(self.style().standardIcon(QStyle.SP_ArrowDown),
@@ -1023,17 +1231,15 @@ class MainWindow(QMainWindow):
         export_tb.setToolTip("Экспорт данных (Ctrl+E)")
         export_tb.triggered.connect(self.process_and_save)
         tb.addAction(export_tb)
-        self.process_act = export_tb  # для блокировки на время экспорта
-
-        tb.addSeparator()
+        self.process_act = export_tb  # disabled during export
 
         self.progress = QProgressBar()
         self.progress.setVisible(False)
-        self.progress.setMaximumWidth(200)
-        tb.addWidget(self.progress)
-
+        self.progress.setFixedWidth(250)
+        self.statusBar().addPermanentWidget(self.progress)
 
     def open_files_dialog(self):
+        """Show a file dialog and import the selected ``.srzip`` files."""
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Выбрать .srzip файлы", "",
             "SRZIP files (*.srzip *.sr);;Все файлы (*)"
@@ -1042,6 +1248,13 @@ class MainWindow(QMainWindow):
             self.open_files(paths)
 
     def open_files(self, paths):
+        """Validate and open the given ``.srzip`` files as tabs.
+
+        Rejects files with unknown or mismatched samplerate.
+
+        Args:
+            paths: Iterable of file paths.
+        """
         for path in paths:
             try:
                 meta = read_metadata(path)
@@ -1069,18 +1282,24 @@ class MainWindow(QMainWindow):
             self.input_area.add_file_tab(path, meta)
 
     def _on_input_empty(self):
+        """Reset samplerate when the last tab is closed."""
         self.expected_samplerate = None
 
     def new_session(self):
-        # закрываем все вкладки
+        """Close all tabs and reset the samplerate and session path."""
         while self.input_area.tabs.count() > 0:
             self.input_area._on_close(0)
         self.expected_samplerate = None
         self._session_path = None
 
-    # ---------- Сохранение / загрузка сессии ----------
+    # ---------- Session save / load ----------
 
     def _collect_session(self):
+        """Serialize current tabs, channel states, and anchors to a dict.
+
+        Returns:
+            A JSON-serializable session dictionary.
+        """
         files = []
         for tab in self.input_area.get_file_tabs():
             probes = []
@@ -1112,7 +1331,13 @@ class MainWindow(QMainWindow):
         }
 
     def _apply_session(self, data):
-        # очищаем текущее состояние
+        """Restore tabs, channel states, and anchors from a session dict.
+
+        Missing files and mismatched samplerates are skipped.
+
+        Args:
+            data: Session dictionary as produced by :meth:`_collect_session`.
+        """
         while self.input_area.tabs.count() > 0:
             self.input_area._on_close(0)
         self.expected_samplerate = None
@@ -1138,7 +1363,6 @@ class MainWindow(QMainWindow):
 
             self.input_area.add_file_tab(path, meta)
 
-            # находим созданную вкладку
             tab = None
             for t in self.input_area.get_file_tabs():
                 if t.path == path:
@@ -1147,7 +1371,6 @@ class MainWindow(QMainWindow):
             if tab is None:
                 continue
 
-            # применяем настройки каналов
             for p in fdesc.get('probes', []):
                 idx = p.get('index')
                 st = tab.channel_state.get(('probe', idx))
@@ -1161,7 +1384,6 @@ class MainWindow(QMainWindow):
                     st['checked'] = bool(a.get('checked', True))
                     st['name'] = a.get('name', st['name'])
 
-            # якорь
             if 'anchor' in fdesc:
                 tab._anchor = int(fdesc['anchor'])
                 tab.offset_spin.blockSignals(True)
@@ -1170,16 +1392,17 @@ class MainWindow(QMainWindow):
                 for vl in tab.plot_widget._vlines:
                     vl.setPos(tab._anchor)
 
-        # обновляем панель каналов для текущей вкладки
         self.input_area._on_current_changed(self.input_area.tabs.currentIndex())
 
     def save_session(self):
+        """Save the session to the current path or prompt via ``Save As``."""
         if self._session_path:
             self._write_session(self._session_path)
         else:
             self.save_session_as()
 
     def save_session_as(self):
+        """Prompt for a session file path and save the session there."""
         path, _ = QFileDialog.getSaveFileName(
             self, "Сохранить сессию", "session.srzipset",
             "SRZIP Session (*.srzipset *.json);;Все файлы (*)"
@@ -1190,6 +1413,11 @@ class MainWindow(QMainWindow):
         self._write_session(path)
 
     def _write_session(self, path):
+        """Write the serialized session to ``path`` as JSON.
+
+        Args:
+            path: Destination path.
+        """
         import json
         try:
             data = self._collect_session()
@@ -1202,6 +1430,7 @@ class MainWindow(QMainWindow):
             f"Сессия сохранена:\n{path}")
 
     def load_session_dialog(self):
+        """Prompt for a session file and load it."""
         path, _ = QFileDialog.getOpenFileName(
             self, "Загрузить сессию", "",
             "SRZIP Session (*.srzipset *.json);;Все файлы (*)"
@@ -1211,6 +1440,11 @@ class MainWindow(QMainWindow):
         self.load_session(path)
 
     def load_session(self, path):
+        """Load a session from ``path`` and apply it.
+
+        Args:
+            path: Session file path.
+        """
         import json
         try:
             with open(path, 'r', encoding='utf-8') as f:
@@ -1221,18 +1455,29 @@ class MainWindow(QMainWindow):
         self._session_path = path
         self._apply_session(data)
 
+    # ---------- Export ----------
+
     def process_and_save(self):
+        """Run the export workflow: pick a path, merge, and write SRZIP.
+
+        Remembers the chosen path in ``QSettings`` for the next export.
+        Shows a progress bar and blocks the Export action while running.
+        """
         file_tabs = self.input_area.get_file_tabs()
         if not file_tabs:
             QMessageBox.warning(self, "Ошибка", "Нет открытых файлов")
             return
 
+        start_path = self._last_export_path or "output.srzip"
         output_path, _ = QFileDialog.getSaveFileName(
-            self, "Экспорт", "output.srzip",
+            self, "Экспорт", start_path,
             "SRZIP files (*.srzip *.sr)"
         )
         if not output_path:
             return
+
+        self._last_export_path = output_path
+        self._settings.setValue("last_export_path", output_path)
 
         self.progress.setVisible(True)
         self.progress.setRange(0, 100)
@@ -1262,10 +1507,11 @@ class MainWindow(QMainWindow):
 
 
 # ============================================================================
-# Точка входа
+# Entry point
 # ============================================================================
 
 def main():
+    """Application entry point."""
     app = QApplication(sys.argv)
     app.setApplicationName("SRZIP Signal Combiner")
     win = MainWindow()
