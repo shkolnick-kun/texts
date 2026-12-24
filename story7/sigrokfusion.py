@@ -948,21 +948,8 @@ class MainWindow(QMainWindow):
 
         tb.addSeparator()
 
-        tb.addWidget(QLabel(" Выходной файл: "))
-        self.output_edit = QLineEdit()
-        self.output_edit.setPlaceholderText("output.srzip")
-        self.output_edit.setMinimumWidth(300)
-        tb.addWidget(self.output_edit)
-
-        browse_btn = QPushButton("Обзор...")
-        browse_btn.clicked.connect(self._browse_output)
-        tb.addWidget(browse_btn)
-
-        tb.addSeparator()
-
-        self.process_btn = QPushButton("⚙ Обработать и сохранить")
-        self.process_btn.clicked.connect(self.process_and_save)
-        tb.addWidget(self.process_btn)
+        self.process_act = tb.addAction("⚙ Обработать и сохранить")
+        self.process_act.triggered.connect(self.process_and_save)
 
         tb.addSeparator()
 
@@ -973,14 +960,6 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.progress.setMaximumWidth(200)
         tb.addWidget(self.progress)
-
-    def _browse_output(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить как", "output.srzip",
-            "SRZIP files (*.srzip *.sr)"
-        )
-        if path:
-            self.output_edit.setText(path)
 
     def open_files_dialog(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -1028,15 +1007,17 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "Нет открытых файлов")
             return
 
-        output_path = self.output_edit.text().strip()
+        output_path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить как", "output.srzip",
+            "SRZIP files (*.srzip *.sr)"
+        )
         if not output_path:
-            QMessageBox.warning(self, "Ошибка", "Укажите путь выходного файла")
             return
 
         self.progress.setVisible(True)
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.process_btn.setEnabled(False)
+        self.process_act.setEnabled(False)
         QApplication.setOverrideCursor(QCursor(Qt.WaitCursor))
 
         def progress_cb(cur, total):
@@ -1048,13 +1029,13 @@ class MainWindow(QMainWindow):
             merge_and_save(file_tabs, output_path, progress_cb)
         except Exception as e:
             self.progress.setVisible(False)
-            self.process_btn.setEnabled(True)
+            self.process_act.setEnabled(True)
             QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "Ошибка обработки", str(e))
             return
 
         self.progress.setVisible(False)
-        self.process_btn.setEnabled(True)
+        self.process_act.setEnabled(True)
         QApplication.restoreOverrideCursor()
         QMessageBox.information(self, "Готово",
             f"Файл успешно сохранён:\n{output_path}")
