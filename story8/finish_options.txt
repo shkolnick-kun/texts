@@ -1,0 +1,13 @@
+# Варианты финишного покрытия (по одному в строке)
+# Строки, начинающиеся с '#', игнорируются
+None
+ПОС-61
+HASL
+HASL Lead-Free
+HASL (бессвинцовый)
+ENIG
+ENEPIG
+OSP
+Immersion Silver
+Immersion Tin
+Hard Gold
