@@ -3,24 +3,30 @@
 """
 PCB Preparation Tool
 Автоматизация подготовки технологической документации на производство ПП.
-Вход: *.gbrjob, stackup.txt, файлы сверловки, PnP, BOM.
-Выход: папка <имя проекта> со всеми переименованными файлами,
-       <проект>-stackup-ru.xlsx, <проект>-stackup-en.xlsx,
-       ReadmeRU.txt, ReadmeEN.txt.
+Вход: *.gbrjob, stackup.txt, файлы сверловки, PnP.
+Выход: папка <имя проекта> с архивами:
+       <проект>-PCB-MF.7z      — герберы (кроме трафаретов), сверловка,
+                              карты сверловки, stackup xlsx, readme RU/EN;
+       <проект>-Assy.7z — герберы трафаретов, PnP, readme RU/EN;
+       ReadmeRU.txt / ReadmeEN.txt — описание каталога.
+
+Зависимости: PyQt5, openpyxl, py7zr.
 """
 
 import sys
 import re
 import json
 import shutil
+from io import BytesIO
 from pathlib import Path
+from datetime import datetime
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QLineEdit, QTextEdit, QTableWidget,
     QTableWidgetItem, QFileDialog, QMessageBox, QGroupBox,
     QComboBox, QHeaderView, QAbstractItemView, QScrollArea,
-    QFormLayout, QSplitter
+    QFormLayout, QSplitter, QCheckBox
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QBrush
@@ -28,6 +34,14 @@ from PyQt5.QtGui import QColor, QBrush
 import openpyxl
 from openpyxl.styles import Font, Alignment
 from openpyxl.utils import get_column_letter
+
+try:
+    import py7zr
+except ImportError:
+    py7zr = None
+
+
+APP_VERSION = '1.0'
 
 
 # ---------------------------------------------------------------------------
@@ -47,7 +61,6 @@ DEFAULT_FINISH_OPTIONS = [
     'Hard Gold',
 ]
 
-# Цвета по умолчанию (отображаются в выпадающих списках на русском)
 DEFAULT_COLORS = [
     'Зелёный',
     'Красный',
@@ -57,7 +70,6 @@ DEFAULT_COLORS = [
     'Желтый',
 ]
 
-# Перевод цветов для англоязычного readme (ключ — в нижнем регистре)
 COLOR_TRANSLATIONS = {
     'зелёный': 'Green',
     'зеленый': 'Green',
@@ -84,12 +96,15 @@ COLOR_TRANSLATIONS = {
 }
 
 
-def translate_color(value, lang):
-    """Переводит название цвета для readme нужного языка.
+def sanitize_name(name):
+    """Заменяет запрещённые в именах файлов символы на '_'."""
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name or '')
+    s = s.strip(' .')
+    return s or 'project'
 
-    Для RU — возвращает как есть (или 'не задано').
-    Для EN — ищет перевод; если не найдено, возвращает исходное значение.
-    """
+
+def translate_color(value, lang):
+    """Переводит название цвета для readme нужного языка."""
     value = (value or '').strip()
     if not value:
         return 'не задано' if lang == 'RU' else 'not set'
@@ -101,11 +116,7 @@ def translate_color(value, lang):
 
 
 def load_finish_options():
-    """Читает finish_options.txt рядом со скриптом.
-
-    Один вариант в строке. Пустые строки и строки, начинающиеся с '#',
-    игнорируются. Если файл отсутствует или пуст — возвращает DEFAULT_FINISH_OPTIONS.
-    """
+    """Читает finish_options.txt рядом со скриптом."""
     path = Path(__file__).resolve().parent / 'finish_options.txt'
     if not path.is_file():
         return list(DEFAULT_FINISH_OPTIONS)
@@ -123,17 +134,18 @@ def load_finish_options():
 
 
 def find_drl_map(drill_path):
-    """Ищет файл карты сверловки рядом с drill-файлом.
-
-    Для project-NPTH.drl(.txt) ищет project-NPTH-drl_map*.pdf в той же папке.
-    Возвращает путь или None.
-    """
+    """Ищет файл карты сверловки рядом с drill-файлом."""
     p = Path(drill_path)
     base = re.sub(r'\.drl(\.txt)?$', '', p.name, flags=re.IGNORECASE)
     for candidate in p.parent.glob(base + '-drl_map*'):
         if candidate.suffix.lower() == '.pdf' and candidate.is_file():
             return str(candidate)
     return None
+
+
+def is_paste_function(func):
+    """True, если FileFunction относится к трафарету (SolderPaste)."""
+    return func.startswith('SolderPaste,')
 
 
 # ---------------------------------------------------------------------------
@@ -326,11 +338,6 @@ class StackupParser:
 
     @staticmethod
     def effective_thickness(layer):
-        """Толщина слоя: своя, либо сумма толщин саблоёв.
-
-        Для меди/маски/шелкографии Thickness стоит прямо в строке layer,
-        для диэлектриков (prepreg/core) — во вложенных sublayer.
-        """
         if layer.thickness:
             return layer.thickness
         if layer.sublayers:
@@ -544,10 +551,7 @@ class StackupModel:
 # ---------------------------------------------------------------------------
 
 def _color_to_human(color):
-    """Преобразует цвет из stackup.txt в каноничное название из DEFAULT_COLORS.
-
-    Возвращает '' если цвет не распознан или 'Not specified'.
-    """
+    """Преобразует цвет из stackup.txt в каноничное название из DEFAULT_COLORS."""
     if not color:
         return ''
     c = color.strip()
@@ -565,7 +569,6 @@ def _color_to_human(color):
             if b > r + 40 and b > g + 40: return 'Пурпурный'
             if r > 180 and g > 180 and b < 120: return 'Желтый'
         return ''
-    # текстовое имя из stackup
     low = c.lower()
     mapping = {
         'white': 'Белый',
@@ -581,11 +584,9 @@ def _color_to_human(color):
     }
     if low in mapping:
         return mapping[low]
-    # уже русское название?
     for canon in DEFAULT_COLORS:
         if canon.lower() == low:
             return canon
-    # частные формы
     for ru, canon in (('зелёная', 'Зелёный'), ('зеленая', 'Зелёный'),
                       ('зелёный', 'Зелёный'), ('зеленый', 'Зелёный'),
                       ('красная', 'Красный'), ('красный', 'Красный'),
@@ -603,6 +604,7 @@ def _color_to_human(color):
 
 
 class ReadmeBuilder:
+    """Формирует readme для разных scope: fab / assembly / root."""
 
     def __init__(self, gbrjob, stackup, model, project_name, params):
         self.gbrjob = gbrjob
@@ -616,7 +618,8 @@ class ReadmeBuilder:
         return f'{x:g} × {y:g} мм'
 
     def _materials_str(self):
-        mats = {l.material for l in self.stackup.dielectric_layers() if l.material}
+        mats = {l.material for l in self.stackup.dielectric_layers()
+                if l.material}
         return ', '.join(sorted(mats)) if mats else 'FR4'
 
     def _copper_thickness_str(self):
@@ -630,7 +633,9 @@ class ReadmeBuilder:
                 return True
         return False
 
-    def _file_list(self, lang):
+    # -- списки файлов по scope ------------------------------------------
+
+    def _fab_file_list(self, lang):
         ru = lang == 'RU'
         entries = []
 
@@ -644,14 +649,6 @@ class ReadmeBuilder:
                 continue
             entries.append((f'*.{e["gerber_ext"]}',
                             e['type_ru'] if ru else e['type_en']))
-
-        for func, d_ru, d_en in (
-            ('SolderPaste,Top', 'трафарет (верх)', 'stencil (top)'),
-            ('SolderPaste,Bot', 'трафарет (низ)', 'stencil (bottom)'),
-        ):
-            f = self.gbrjob.find_file(func)
-            if f:
-                entries.append((f'*.{f["ext"]}', d_ru if ru else d_en))
 
         has_plated = any(d['type'] == 'Plated'
                          for d in self.params.get('drills', []))
@@ -682,113 +679,175 @@ class ReadmeBuilder:
 
         return entries
 
-    def build(self, lang):
+    def _assembly_file_list(self, lang):
+        ru = lang == 'RU'
+        entries = []
+
+        for func, d_ru, d_en in (
+            ('SolderPaste,Top', 'трафарет (верх)', 'stencil (top)'),
+            ('SolderPaste,Bot', 'трафарет (низ)', 'stencil (bottom)'),
+        ):
+            f = self.gbrjob.find_file(func)
+            if f:
+                entries.append((f'*.{f["ext"]}', d_ru if ru else d_en))
+
+        sides = {p['side'] for p in self.params.get('pnp', [])}
+        if 'top' in sides:
+            entries.append(('*-Top.PnP.txt',
+                            'размещение компонентов (верх)' if ru
+                            else 'component placement (top)'))
+        if 'bottom' in sides:
+            entries.append(('*-Bottom.PnP.txt',
+                            'размещение компонентов (низ)' if ru
+                            else 'component placement (bottom)'))
+
+        return entries
+
+    # -- вспомогательные блоки -------------------------------------------
+
+    def _board_description(self, lang, full=True):
+        """Описание платы. full=True — полное (для fab), иначе краткое."""
         ru = lang == 'RU'
         L = []
         p = self.params
-
-        mask_top = translate_color(p['mask_top'], lang)
-        mask_bot = translate_color(p['mask_bot'], lang)
-        silk_top = translate_color(p['silk_top'], lang)
-        silk_bot = translate_color(p['silk_bot'], lang)
 
         if ru:
             L.append('Описание печатной платы:')
             L.append(f'1. Размер: {self._size_str()}')
             L.append(f'2. Количество слоёв: {self.gbrjob.layer_number}')
-            L.append(f'3. Материал: {self._materials_str()}')
-            L.append(f'4. Толщина платы: {self.gbrjob.board_thickness:g} мм')
-            L.append(f'5. Толщина фольги: {self._copper_thickness_str()}')
-            L.append(f'6. Маска: {mask_top} (верх), {mask_bot} (низ)')
-            L.append(f'7. Маркировка: {silk_top} (верх), {silk_bot} (низ)')
-            if p.get('finish'):
-                L.append(f'8. Финишное покрытие: {p["finish"]}')
-            L.append('')
-
-            L.append('Описание технологических файлов для изготовления платы:')
-            for i, (name, desc) in enumerate(self._file_list('RU'), 1):
-                L.append(f'{i}. {name:<22} - {desc};')
-            L.append('')
-
-            pnp_lines = self._pnp_lines('RU')
-            if pnp_lines:
-                L.append('Описание технологических файлов для сборки печатного узла:')
-                for i, line in enumerate(pnp_lines, 1):
-                    L.append(f'{i}. {line};')
-                L.append('')
-
-            bom_lines = self._bom_lines('RU')
-            if bom_lines:
-                L.append('Списки ПКИ для закупки:')
-                for i, line in enumerate(bom_lines, 1):
-                    L.append(f'{i}. {line};')
-                L.append('')
-
-            L.append('Примечания:')
-            L.append(f'* - {self.project_name}')
-            if p.get('notes'):
-                L.append(p['notes'])
+            if full:
+                L.append(f'3. Материал: {self._materials_str()}')
+                L.append(f'4. Толщина платы: '
+                         f'{self.gbrjob.board_thickness:g} мм')
+                L.append(f'5. Толщина фольги: '
+                         f'{self._copper_thickness_str()}')
+                mask_top = translate_color(p['mask_top'], lang)
+                mask_bot = translate_color(p['mask_bot'], lang)
+                silk_top = translate_color(p['silk_top'], lang)
+                silk_bot = translate_color(p['silk_bot'], lang)
+                L.append(f'6. Маска: {mask_top} (верх), '
+                         f'{mask_bot} (низ)')
+                L.append(f'7. Маркировка: {silk_top} (верх), '
+                         f'{silk_bot} (низ)')
+                if p.get('finish'):
+                    L.append(f'8. Финишное покрытие: {p["finish"]}')
         else:
             L.append('PCB description:')
             L.append(f'1. Size: {self._size_str()}')
             L.append(f'2. Layer count: {self.gbrjob.layer_number}')
-            L.append(f'3. Material: {self._materials_str()}')
-            L.append(f'4. Board thickness: {self.gbrjob.board_thickness:g} mm')
-            L.append(f'5. Copper thickness: {self._copper_thickness_str()}')
-            L.append(f'6. Solder mask: {mask_top} (top), {mask_bot} (bottom)')
-            L.append(f'7. Legend: {silk_top} (top), {silk_bot} (bottom)')
-            if p.get('finish'):
-                L.append(f'8. Surface finish: {p["finish"]}')
-            L.append('')
+            if full:
+                L.append(f'3. Material: {self._materials_str()}')
+                L.append(f'4. Board thickness: '
+                         f'{self.gbrjob.board_thickness:g} mm')
+                L.append(f'5. Copper thickness: '
+                         f'{self._copper_thickness_str()}')
+                mask_top = translate_color(p['mask_top'], lang)
+                mask_bot = translate_color(p['mask_bot'], lang)
+                silk_top = translate_color(p['silk_top'], lang)
+                silk_bot = translate_color(p['silk_bot'], lang)
+                L.append(f'6. Solder mask: {mask_top} (top), '
+                         f'{mask_bot} (bottom)')
+                L.append(f'7. Legend: {silk_top} (top), '
+                         f'{silk_bot} (bottom)')
+                if p.get('finish'):
+                    L.append(f'8. Surface finish: {p["finish"]}')
+        L.append('')
+        return L
 
-            L.append('Fabrication files:')
-            for i, (name, desc) in enumerate(self._file_list('EN'), 1):
+    # -- сборка -----------------------------------------------------------
+
+    def build(self, lang, scope='fab'):
+        if scope == 'root':
+            return self._build_root(lang)
+
+        ru = lang == 'RU'
+        L = []
+
+        if scope == 'fab':
+            L += self._board_description(lang, full=True)
+            if ru:
+                L.append('Описание технологических файлов для '
+                         'изготовления платы:')
+            else:
+                L.append('Fabrication files:')
+            for i, (name, desc) in enumerate(self._fab_file_list(lang), 1):
                 L.append(f'{i}. {name:<22} - {desc};')
             L.append('')
-
-            pnp_lines = self._pnp_lines('EN')
-            if pnp_lines:
-                L.append('Assembly files:')
-                for i, line in enumerate(pnp_lines, 1):
-                    L.append(f'{i}. {line};')
-                L.append('')
-
-            bom_lines = self._bom_lines('EN')
-            if bom_lines:
-                L.append('BOM files:')
-                for i, line in enumerate(bom_lines, 1):
-                    L.append(f'{i}. {line};')
-                L.append('')
-
-            L.append('Notes:')
+            if ru:
+                L.append('Примечания:')
+            else:
+                L.append('Notes:')
             L.append(f'* - {self.project_name}')
-            if p.get('notes'):
-                L.append(p['notes'])
+            if self.params.get('notes'):
+                L.append(self.params['notes'])
+
+        elif scope == 'assembly':
+            L += self._board_description(lang, full=False)
+            if ru:
+                L.append('Описание технологических файлов для '
+                         'сборки печатного узла:')
+            else:
+                L.append('Assembly files:')
+            for i, (name, desc) in enumerate(
+                    self._assembly_file_list(lang), 1):
+                L.append(f'{i}. {name:<22} - {desc};')
+            L.append('')
+            if ru:
+                L.append('Примечания:')
+            else:
+                L.append('Notes:')
+            L.append(f'* - {self.project_name}')
+            if self.params.get('notes'):
+                L.append(self.params['notes'])
 
         return '\n'.join(L) + '\n'
 
-    def _pnp_lines(self, lang):
+    def _build_root(self, lang):
         ru = lang == 'RU'
-        lines = []
-        sides = {p['side'] for p in self.params.get('pnp', [])}
-        if 'top' in sides:
-            lines.append('*-Top.PnP.txt    - ' +
-                         ('размещение компонентов (верх)' if ru
-                          else 'component placement (top)'))
-        if 'bottom' in sides:
-            lines.append('*-Bottom.PnP.txt - ' +
-                         ('размещение компонентов (низ)' if ru
-                          else 'component placement (bottom)'))
-        return lines
+        L = []
+        pname = self.project_name
 
-    def _bom_lines(self, lang):
-        ru = lang == 'RU'
-        lines = []
-        for i, b in enumerate(self.params.get('bom', []), 1):
-            fname = Path(b['path']).name
-            lines.append(f'{fname} - ' +
-                         (f'Исполнение {i}' if ru else f'Assembly {i}'))
-        return lines
+        if ru:
+            L.append('Описание каталога с выходными файлами:')
+            L.append(f'Проект: {pname}')
+            if self.gbrjob.revision:
+                L.append(f'Ревизия: {self.gbrjob.revision}')
+            L.append(f'Дата формирования: '
+                     f'{self.params.get("date", "")}')
+            L.append(f'Версия утилиты: {APP_VERSION}')
+            L.append('')
+            L.append(f'1. {pname}-PCB-MF.7z — архив для производства ПП:')
+            L.append('   - гербер-файлы (медь, маска, маркировка, контур);')
+            L.append('   - файлы сверловки и карты сверловки;')
+            L.append('   - структура ПП (stackup-ru.xlsx, stackup-en.xlsx);')
+            L.append('   - ReadmeRU.txt, ReadmeEN.txt (описание '
+                     'производства).')
+            L.append(f'2. {pname}-Assy.7z — архив для сборки '
+                     f'печатных узлов:')
+            L.append('   - гербер-файлы трафаретов;')
+            L.append('   - файлы размещения компонентов (PnP);')
+            L.append('   - ReadmeRU.txt, ReadmeEN.txt (описание сборки).')
+        else:
+            L.append('Output directory description:')
+            L.append(f'Project: {pname}')
+            if self.gbrjob.revision:
+                L.append(f'Revision: {self.gbrjob.revision}')
+            L.append(f'Generated: {self.params.get("date", "")}')
+            L.append(f'Tool version: {APP_VERSION}')
+            L.append('')
+            L.append(f'1. {pname}-PCB-MF.7z — PCB fabrication archive:')
+            L.append('   - gerber files (copper, mask, legend, outline);')
+            L.append('   - drill files and drill maps;')
+            L.append('   - stackup (stackup-ru.xlsx, stackup-en.xlsx);')
+            L.append('   - ReadmeRU.txt, ReadmeEN.txt '
+                     '(fabrication description).')
+            L.append(f'2. {pname}-Assy.7z — PCBA assembly archive:')
+            L.append('   - stencil gerber files;')
+            L.append('   - component placement files (PnP);')
+            L.append('   - ReadmeRU.txt, ReadmeEN.txt '
+                     '(assembly description).')
+
+        return '\n'.join(L) + '\n'
 
 
 # ---------------------------------------------------------------------------
@@ -807,7 +866,6 @@ class MainWindow(QMainWindow):
         self.stackup_model = None
         self.drill_files = []
         self.pnp_files = []
-        self.bom_files = []
         self.output_base = None
 
         self.finish_options = load_finish_options()
@@ -842,11 +900,8 @@ class MainWindow(QMainWindow):
         row2.addWidget(self._group_pnp(), 1)
         vbox.addLayout(row2)
 
-        # Строка 3: BOM | Параметры платы
-        row3 = QHBoxLayout()
-        row3.addWidget(self._group_bom(), 1)
-        row3.addWidget(self._group_params(), 1)
-        vbox.addLayout(row3)
+        # Строка 3: Параметры платы (на всю ширину)
+        vbox.addWidget(self._group_params())
 
         # Предпросмотр стека — на всю ширину
         vbox.addWidget(self._group_stackup_preview())
@@ -898,8 +953,10 @@ class MainWindow(QMainWindow):
         self.tbl_drill = QTableWidget(0, 6)
         self.tbl_drill.setHorizontalHeaderLabels(
             ['Файл', 'Тип', 'Инструментов', 'Отверстий', 'M48 ok', 'Карта'])
-        self.tbl_drill.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.tbl_drill.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.tbl_drill.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.Stretch)
+        self.tbl_drill.horizontalHeader().setSectionResizeMode(
+            5, QHeaderView.Stretch)
         self.tbl_drill.verticalHeader().setVisible(False)
         self.tbl_drill.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_drill.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -920,8 +977,10 @@ class MainWindow(QMainWindow):
         g = QGroupBox('Pick&Place (PnP)')
         v = QVBoxLayout(g)
         self.tbl_pnp = QTableWidget(0, 3)
-        self.tbl_pnp.setHorizontalHeaderLabels(['Файл', 'Side', 'Компонентов'])
-        self.tbl_pnp.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tbl_pnp.setHorizontalHeaderLabels(
+            ['Файл', 'Side', 'Компонентов'])
+        self.tbl_pnp.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.Stretch)
         self.tbl_pnp.verticalHeader().setVisible(False)
         self.tbl_pnp.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_pnp.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -934,28 +993,6 @@ class MainWindow(QMainWindow):
         b_del = QPushButton('− Удалить')
         b_del.clicked.connect(lambda: self._del_rows(
             self.tbl_pnp, self.pnp_files, self._refresh_pnp_table))
-        hb.addWidget(b_add); hb.addWidget(b_del); hb.addStretch()
-        v.addLayout(hb)
-        return g
-
-    def _group_bom(self):
-        g = QGroupBox('BOM')
-        v = QVBoxLayout(g)
-        self.tbl_bom = QTableWidget(0, 2)
-        self.tbl_bom.setHorizontalHeaderLabels(['Файл', 'Исполнение'])
-        self.tbl_bom.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.tbl_bom.verticalHeader().setVisible(False)
-        self.tbl_bom.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tbl_bom.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.tbl_bom.setMinimumHeight(200)
-        v.addWidget(self.tbl_bom)
-
-        hb = QHBoxLayout()
-        b_add = QPushButton('+ Добавить')
-        b_add.clicked.connect(self._add_bom)
-        b_del = QPushButton('− Удалить')
-        b_del.clicked.connect(lambda: self._del_rows(
-            self.tbl_bom, self.bom_files, self._refresh_bom_table))
         hb.addWidget(b_add); hb.addWidget(b_del); hb.addStretch()
         v.addLayout(hb)
         return g
@@ -993,8 +1030,10 @@ class MainWindow(QMainWindow):
         self.tbl_stack = QTableWidget(0, 6)
         self.tbl_stack.setHorizontalHeaderLabels(
             ['№', 'Тип слоя', 'Имя', 'Материал', 'Толщина, мм', 'Гербер'])
-        self.tbl_stack.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.tbl_stack.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.tbl_stack.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.Stretch)
+        self.tbl_stack.horizontalHeader().setSectionResizeMode(
+            5, QHeaderView.Stretch)
         self.tbl_stack.verticalHeader().setVisible(False)
         self.tbl_stack.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl_stack.setMinimumHeight(320)
@@ -1022,6 +1061,12 @@ class MainWindow(QMainWindow):
 
         h.addSpacing(16)
 
+        self.chk_ultra = QCheckBox('Максимальное сжатие')
+        self.chk_ultra.setChecked(True)
+        h.addWidget(self.chk_ultra)
+
+        h.addSpacing(16)
+
         self.btn_run = QPushButton('Сформировать')
         self.btn_run.setMinimumHeight(34)
         self.btn_run.clicked.connect(self._run)
@@ -1032,7 +1077,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ actions
     def _pick_gbrjob(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, 'Выбор Gerber Job', '', 'Gerber Job (*.gbrjob);;Все файлы (*)')
+            self, 'Выбор Gerber Job', '',
+            'Gerber Job (*.gbrjob);;Все файлы (*)')
         if not path:
             return
         try:
@@ -1047,8 +1093,10 @@ class MainWindow(QMainWindow):
             self.ed_project.setText(self.gbrjob.name)
         self._set_finish(self.gbrjob.finish or '')
         self._log(f'Загружен gbrjob: {path}')
-        self._log(f'  Проект: {self.gbrjob.name}  Ревизия: {self.gbrjob.revision}')
-        self._log(f'  Размер: {self.gbrjob.size[0]} × {self.gbrjob.size[1]} мм, '
+        self._log(f'  Проект: {self.gbrjob.name}  '
+                  f'Ревизия: {self.gbrjob.revision}')
+        self._log(f'  Размер: {self.gbrjob.size[0]} × '
+                  f'{self.gbrjob.size[1]} мм, '
                   f'слоёв меди: {self.gbrjob.copper_count()}, '
                   f'толщина: {self.gbrjob.board_thickness} мм')
         self._refresh_stackup_preview()
@@ -1056,7 +1104,8 @@ class MainWindow(QMainWindow):
 
     def _pick_stackup(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, 'Выбор stackup.txt', '', 'Stackup (*.txt);;Все файлы (*)')
+            self, 'Выбор stackup.txt', '',
+            'Stackup (*.txt);;Все файлы (*)')
         if not path:
             return
         try:
@@ -1122,11 +1171,13 @@ class MainWindow(QMainWindow):
             typ = DrillHelper.classify(p)
             if not ok:
                 QMessageBox.warning(self, 'Ошибка',
-                    f'Файл не является Excellon (нет M48 в первой строке):\n{p}')
+                    f'Файл не является Excellon '
+                    f'(нет M48 в первой строке):\n{p}')
                 continue
             if typ is None:
                 QMessageBox.warning(self, 'Ошибка',
-                    f'Не удалось определить тип сверловки по имени файла:\n{p}')
+                    f'Не удалось определить тип сверловки '
+                    f'по имени файла:\n{p}')
                 continue
             drl_map = find_drl_map(p)
             self.drill_files.append({
@@ -1146,24 +1197,17 @@ class MainWindow(QMainWindow):
             side = PnPHelper.detect_side(p)
             if side not in ('top', 'bottom'):
                 QMessageBox.warning(self, 'Ошибка',
-                    f'Не удалось определить сторону (колонка Side):\n{p}')
+                    f'Не удалось определить сторону '
+                    f'(колонка Side):\n{p}')
                 continue
             self.pnp_files.append({'path': p, 'side': side})
             self._log(f'  + PnP {side}: {Path(p).name}')
         self._refresh_pnp_table()
 
-    def _add_bom(self):
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, 'Выбор BOM', '',
-            'BOM (*.xlsx *.csv *.xls);;Все файлы (*)')
-        for p in paths:
-            self.bom_files.append({'path': p})
-            self._log(f'  + BOM: {Path(p).name}')
-        self._refresh_bom_table()
-
     @staticmethod
     def _del_rows(table, model, refresh):
-        rows = sorted({i.row() for i in table.selectedIndexes()}, reverse=True)
+        rows = sorted({i.row() for i in table.selectedIndexes()},
+                      reverse=True)
         for r in rows:
             if 0 <= r < len(model):
                 del model[r]
@@ -1189,19 +1233,15 @@ class MainWindow(QMainWindow):
             for j, v in enumerate(vals):
                 self.tbl_pnp.setItem(i, j, QTableWidgetItem(v))
 
-    def _refresh_bom_table(self):
-        self.tbl_bom.setRowCount(len(self.bom_files))
-        for i, d in enumerate(self.bom_files):
-            self.tbl_bom.setItem(i, 0, QTableWidgetItem(Path(d['path']).name))
-            self.tbl_bom.setItem(i, 1, QTableWidgetItem(f'Исполнение {i + 1}'))
-
     def _refresh_stackup_preview(self):
         if not (self.gbrjob and self.stackup):
             self.tbl_stack.setRowCount(0)
             return
-        pname = self.ed_project.text().strip() or self.gbrjob.name
+        pname = sanitize_name(
+            self.ed_project.text().strip() or self.gbrjob.name)
         try:
-            self.stackup_model = StackupModel(self.stackup, self.gbrjob, pname)
+            self.stackup_model = StackupModel(self.stackup, self.gbrjob,
+                                              pname)
         except Exception as e:
             self._log(f'Ошибка построения стека: {e}')
             self.tbl_stack.setRowCount(0)
@@ -1228,7 +1268,8 @@ class MainWindow(QMainWindow):
         ok = (self.gbrjob is not None
               and self.stackup is not None
               and bool(self.ed_project.text().strip())
-              and self.output_base is not None)
+              and self.output_base is not None
+              and py7zr is not None)
         self.btn_run.setEnabled(ok)
 
     def _log(self, msg):
@@ -1236,11 +1277,18 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ Запуск
     def _run(self):
+        if py7zr is None:
+            QMessageBox.critical(
+                self, 'Ошибка',
+                'Не установлен модуль py7zr.\n'
+                'Установите: pip install py7zr')
+            return
         if not (self.gbrjob and self.stackup and self.stackup_model):
-            QMessageBox.warning(self, 'Ошибка', 'Не все входные данные заданы.')
+            QMessageBox.warning(self, 'Ошибка',
+                                'Не все входные данные заданы.')
             return
 
-        project_name = self.ed_project.text().strip()
+        project_name = sanitize_name(self.ed_project.text().strip())
         if not project_name:
             QMessageBox.warning(self, 'Ошибка', 'Не задано имя проекта.')
             return
@@ -1255,9 +1303,11 @@ class MainWindow(QMainWindow):
             if r != QMessageBox.Yes:
                 return
 
-        diff = abs(self.stackup.total_thickness() - self.gbrjob.board_thickness)
+        diff = abs(self.stackup.total_thickness()
+                   - self.gbrjob.board_thickness)
         if diff > 0.02:
-            self._log(f'! Сумма толщин стека ({self.stackup.total_thickness()} мм) '
+            self._log(f'! Сумма толщин стека '
+                      f'({self.stackup.total_thickness()} мм) '
                       f'расходится с толщиной платы в gbrjob '
                       f'({self.gbrjob.board_thickness} мм)')
 
@@ -1271,13 +1321,42 @@ class MainWindow(QMainWindow):
 
         self._log(f'\n=== Формирование в {out_dir} ===')
 
+        # Пересобираем модель с актуальным (санитизированным) именем
         try:
-            self._copy_gerbers(out_dir, project_name)
-            self._copy_drills(out_dir, project_name)
-            self._copy_pnp(out_dir, project_name)
-            self._copy_bom(out_dir)
-            self._write_stackup_xlsx(out_dir, project_name)
-            self._write_readme(out_dir, project_name)
+            self.stackup_model = StackupModel(
+                self.stackup, self.gbrjob, project_name)
+        except Exception as e:
+            QMessageBox.critical(self, 'Ошибка',
+                                 f'Ошибка модели стека:\n{e}')
+            return
+
+        ultra = self.chk_ultra.isChecked()
+        date_str = datetime.now().strftime('%Y-%m-%d')
+
+        params = {
+            'mask_top': self.cmb_mask_top.currentText().strip()
+                        or 'не задано',
+            'mask_bot': self.cmb_mask_bot.currentText().strip()
+                        or 'не задано',
+            'silk_top': self.cmb_silk_top.currentText().strip()
+                        or 'не задано',
+            'silk_bot': self.cmb_silk_bot.currentText().strip()
+                        or 'не задано',
+            'finish': self.cmb_finish.currentText().strip(),
+            'notes': self.ed_notes.text().strip(),
+            'drills': self.drill_files,
+            'pnp': self.pnp_files,
+            'date': date_str,
+        }
+
+        try:
+            fab_entries, asm_entries = self._collect_entries(
+                project_name, params)
+            self._make_7z(out_dir / f'{project_name}-PCB-MF.7z',
+                          fab_entries, ultra)
+            self._make_7z(out_dir / f'{project_name}-Assy.7z',
+                          asm_entries, ultra)
+            self._write_root_readme(out_dir, project_name, params)
         except Exception as e:
             self._log(f'ОШИБКА: {e}')
             QMessageBox.critical(self, 'Ошибка', str(e))
@@ -1287,9 +1366,22 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, 'Готово',
             f'Документация сформирована:\n{out_dir}')
 
-    # ---- Копирование ----------------------------------------------------
-    def _copy_gerbers(self, out_dir, project_name):
+    # ---- Сборка списков файлов для архивов ------------------------------
+    def _collect_entries(self, project_name, params):
+        """Возвращает (fab_entries, asm_entries) — списки (src, arcname).
+
+        src — Path к файлу или bytes (для генерируемого содержимого).
+        arcname — путь внутри архива, с папкой <project>-PCB-MF/ или
+        <project>-Assy/.
+        """
+        fab_folder = f'{project_name}-PCB-MF'
+        asm_folder = f'{project_name}-Assy'
         base = self.gbrjob.base_dir
+
+        fab_entries = []
+        asm_entries = []
+
+        # --- Герберы ---
         for f in self.gbrjob.files:
             src = Path(f['path'])
             if not src.is_absolute():
@@ -1297,83 +1389,128 @@ class MainWindow(QMainWindow):
             if not src.exists():
                 self._log(f'! Не найден гербер: {src}')
                 continue
-            dst = out_dir / f'{project_name}.{f["ext"]}'
-            shutil.copy2(src, dst)
-            self._log(f'  {src.name} -> {dst.name}')
+            arcname = f'{project_name}.{f["ext"]}'
+            if is_paste_function(f['function']):
+                asm_entries.append((src, f'{asm_folder}/{arcname}'))
+                self._log(f'  [asm] {src.name} -> {arcname}')
+            else:
+                fab_entries.append((src, f'{fab_folder}/{arcname}'))
+                self._log(f'  [fab] {src.name} -> {arcname}')
 
-    def _copy_drills(self, out_dir, project_name):
+        # --- Сверловка + карты ---
         plated = [d for d in self.drill_files if d['type'] == 'Plated']
-        nonplated = [d for d in self.drill_files if d['type'] == 'NonPlated']
-        self._copy_drill_group(
+        nonplated = [d for d in self.drill_files
+                     if d['type'] == 'NonPlated']
+        self._collect_drill_group(
             plated,
-            out_dir / f'{project_name}-Plated.drl',
-            out_dir / f'{project_name}-Plated-drl_map.pdf')
-        self._copy_drill_group(
+            fab_folder,
+            f'{project_name}-Plated.drl',
+            f'{project_name}-Plated-drl_map.pdf',
+            fab_entries)
+        self._collect_drill_group(
             nonplated,
-            out_dir / f'{project_name}-NonPlated.drl',
-            out_dir / f'{project_name}-NonPlated-drl_map.pdf')
+            fab_folder,
+            f'{project_name}-NonPlated.drl',
+            f'{project_name}-NonPlated-drl_map.pdf',
+            fab_entries)
 
-    def _copy_drill_group(self, files, dst_drl, dst_map):
+        # --- PnP ---
+        top = [p for p in self.pnp_files if p['side'] == 'top']
+        bot = [p for p in self.pnp_files if p['side'] == 'bottom']
+        if top:
+            name = f'{project_name}-Top.PnP.txt'
+            asm_entries.append(
+                (Path(top[0]['path']), f'{asm_folder}/{name}'))
+            self._log(f'  [asm] {Path(top[0]["path"]).name} -> {name}')
+        if bot:
+            name = f'{project_name}-Bottom.PnP.txt'
+            asm_entries.append(
+                (Path(bot[0]['path']), f'{asm_folder}/{name}'))
+            self._log(f'  [asm] {Path(bot[0]["path"]).name} -> {name}')
+
+        # --- Stackup xlsx (в fab) ---
+        fab_entries.append((
+            self._build_stackup_xlsx_bytes('ru'),
+            f'{fab_folder}/{project_name}-stackup-ru.xlsx'))
+        self._log(f'  [fab] -> {project_name}-stackup-ru.xlsx')
+        fab_entries.append((
+            self._build_stackup_xlsx_bytes('en'),
+            f'{fab_folder}/{project_name}-stackup-en.xlsx'))
+        self._log(f'  [fab] -> {project_name}-stackup-en.xlsx')
+
+        # --- Readme ---
+        builder = ReadmeBuilder(self.gbrjob, self.stackup,
+                                self.stackup_model, project_name, params)
+
+        for lang, fname in (('RU', 'ReadmeRU.txt'),
+                            ('EN', 'ReadmeEN.txt')):
+            text = builder.build(lang, scope='fab')
+            fab_entries.append((
+                text.encode('utf-8'),
+                f'{fab_folder}/{fname}'))
+            self._log(f'  [fab] -> {fname}')
+
+        for lang, fname in (('RU', 'ReadmeRU.txt'),
+                            ('EN', 'ReadmeEN.txt')):
+            text = builder.build(lang, scope='assembly')
+            asm_entries.append((
+                text.encode('utf-8'),
+                f'{asm_folder}/{fname}'))
+            self._log(f'  [asm] -> {fname}')
+
+        return fab_entries, asm_entries
+
+    def _collect_drill_group(self, files, folder, dst_drl_name,
+                             dst_map_name, entries):
         if not files:
             return
         if len(files) > 1:
             self._log(f'! Несколько файлов сверловки одного типа; '
                       f'беру первый: {Path(files[0]["path"]).name}')
         first = files[0]
-        shutil.copy2(first['path'], dst_drl)
-        self._log(f'  {Path(first["path"]).name} -> {dst_drl.name}')
+        entries.append((Path(first['path']), f'{folder}/{dst_drl_name}'))
+        self._log(f'  [fab] {Path(first["path"]).name} -> {dst_drl_name}')
         if first.get('drl_map'):
-            shutil.copy2(first['drl_map'], dst_map)
-            self._log(f'  {Path(first["drl_map"]).name} -> {dst_map.name}')
+            entries.append((Path(first['drl_map']),
+                            f'{folder}/{dst_map_name}'))
+            self._log(f'  [fab] {Path(first["drl_map"]).name} -> '
+                      f'{dst_map_name}')
 
-    def _copy_pnp(self, out_dir, project_name):
-        top = [p for p in self.pnp_files if p['side'] == 'top']
-        bot = [p for p in self.pnp_files if p['side'] == 'bottom']
-        if top:
-            dst = out_dir / f'{project_name}-Top.PnP.txt'
-            shutil.copy2(top[0]['path'], dst)
-            self._log(f'  {Path(top[0]["path"]).name} -> {dst.name}')
-        if bot:
-            dst = out_dir / f'{project_name}-Bottom.PnP.txt'
-            shutil.copy2(bot[0]['path'], dst)
-            self._log(f'  {Path(bot[0]["path"]).name} -> {dst.name}')
+    # ---- Упаковка 7z ----------------------------------------------------
+    def _make_7z(self, archive_path, entries, ultra):
+        if not entries:
+            self._log(f'! Архив пуст: {archive_path.name}')
+            return
+        filters = None
+        if ultra:
+            filters = [{'id': py7zr.FILTER_LZMA2,
+                        'preset': 9 | py7zr.PRESET_EXTREME}]
+        with py7zr.SevenZipFile(archive_path, 'w',
+                                filters=filters) as z:
+            for src, arcname in entries:
+                if isinstance(src, (bytes, bytearray)):
+                    z.writef(BytesIO(src), arcname)
+                else:
+                    z.write(src, arcname)
+        self._log(f'  -> архив {archive_path.name} '
+                  f'({len(entries)} файлов)')
 
-    def _copy_bom(self, out_dir):
-        for b in self.bom_files:
-            src = Path(b['path'])
-            dst = out_dir / src.name
-            shutil.copy2(src, dst)
-            self._log(f'  {src.name} -> {dst.name}')
+    # ---- Stackup xlsx в память -----------------------------------------
+    def _build_stackup_xlsx_bytes(self, lang):
+        ru = lang == 'ru'
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = 'stackup-ru' if ru else 'stackup-en'
 
-    # ---- XLSX (два отдельных файла) -------------------------------------
-    def _write_stackup_xlsx(self, out_dir, project_name):
-        wb_ru = openpyxl.Workbook()
-        ws_ru = wb_ru.active
-        ws_ru.title = 'stackup-ru'
-        self._write_stackup_sheet(
-            ws_ru,
-            headers=['№', 'Имя файла гербер', 'Тип слоя',
-                     'Материал', 'Толщина, мм'],
-            type_field='type_ru',
-            material_dash='—')
-        dst_ru = out_dir / f'{project_name}-stackup-ru.xlsx'
-        wb_ru.save(dst_ru)
-        self._log(f'  -> {dst_ru.name}')
+        if ru:
+            headers = ['№', 'Имя файла гербер', 'Тип слоя',
+                       'Материал', 'Толщина, мм']
+            type_field = 'type_ru'
+        else:
+            headers = ['#', 'Gerber file name', 'Layer type',
+                       'Material', 'Thickness, mm']
+            type_field = 'type_en'
 
-        wb_en = openpyxl.Workbook()
-        ws_en = wb_en.active
-        ws_en.title = 'stackup-en'
-        self._write_stackup_sheet(
-            ws_en,
-            headers=['#', 'Gerber file name', 'Layer type',
-                     'Material', 'Thickness, mm'],
-            type_field='type_en',
-            material_dash='—')
-        dst_en = out_dir / f'{project_name}-stackup-en.xlsx'
-        wb_en.save(dst_en)
-        self._log(f'  -> {dst_en.name}')
-
-    def _write_stackup_sheet(self, ws, headers, type_field, material_dash):
         ws.append(headers)
         for c in range(1, len(headers) + 1):
             cell = ws.cell(row=1, column=c)
@@ -1388,9 +1525,10 @@ class MainWindow(QMainWindow):
             ws.cell(row=row, column=1, value=n)
             ws.cell(row=row, column=2, value=e['gerber_name'] or '-')
             ws.cell(row=row, column=3, value=e[type_field])
-            ws.cell(row=row, column=4, value=e['material'] or material_dash)
+            ws.cell(row=row, column=4, value=e['material'] or '—')
             ws.cell(row=row, column=5,
-                    value=e['thickness'] if e['thickness'] is not None else '—')
+                    value=e['thickness']
+                    if e['thickness'] is not None else '—')
             row += 1
             n += 1
 
@@ -1398,24 +1536,17 @@ class MainWindow(QMainWindow):
         for i, w in enumerate(widths, 1):
             ws.column_dimensions[get_column_letter(i)].width = w
 
-    # ---- Readme ---------------------------------------------------------
-    def _write_readme(self, out_dir, project_name):
-        params = {
-            'mask_top': self.cmb_mask_top.currentText().strip() or 'не задано',
-            'mask_bot': self.cmb_mask_bot.currentText().strip() or 'не задано',
-            'silk_top': self.cmb_silk_top.currentText().strip() or 'не задано',
-            'silk_bot': self.cmb_silk_bot.currentText().strip() or 'не задано',
-            'finish': self.cmb_finish.currentText().strip(),
-            'notes': self.ed_notes.text().strip(),
-            'drills': self.drill_files,
-            'pnp': self.pnp_files,
-            'bom': self.bom_files,
-        }
+        bio = BytesIO()
+        wb.save(bio)
+        return bio.getvalue()
+
+    # ---- Корневой readme ------------------------------------------------
+    def _write_root_readme(self, out_dir, project_name, params):
         builder = ReadmeBuilder(self.gbrjob, self.stackup,
                                 self.stackup_model, project_name, params)
-
-        for lang, fname in (('RU', 'ReadmeRU.txt'), ('EN', 'ReadmeEN.txt')):
-            text = builder.build(lang)
+        for lang, fname in (('RU', 'ReadmeRU.txt'),
+                            ('EN', 'ReadmeEN.txt')):
+            text = builder.build(lang, scope='root')
             dst = out_dir / fname
             dst.write_text(text, encoding='utf-8')
             self._log(f'  -> {dst.name}')
