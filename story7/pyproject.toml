@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sigrokfusion"
+version = "0.1.0"
+description = "Sigrok data fusion tool — merge Sigrok/PulseView (.srzip) files with anchor-based time alignment"
+readme = "Readme.md"
+requires-python = ">=3.8"
+license = {file = "COPYING"}
+authors = [
+    {name = "anonimous", email = "shkolnick.kun@gmail.com"},
+]
+keywords = ["sigrok", "srzip", "pulseview", "logic analyzer", "signal"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "PyQt5",
+    "numpy",
+    "pyqtgraph",
+]
+
+[project.scripts]
+sigrokfusion = "sigrokfusion:main"
+
+[tool.setuptools]
+py-modules = ["sigrokfusion"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+sigrokfusion = ["locale/*.mo"]

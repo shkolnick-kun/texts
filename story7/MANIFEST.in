@@ -1,0 +1,4 @@
+include Readme.md
+include COPYING
+include build-locale.sh
+recursive-include locale *.po *.pot

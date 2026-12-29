@@ -1,0 +1,224 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the sigrokfusion package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: sigrokfusion\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-29 11:18+0500\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=CHARSET\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: sigrokfusion.py:174
+#, python-brace-format
+msgid "File {path} has no metadata entry"
+msgstr ""
+
+#: sigrokfusion.py:567
+msgid "Sample"
+msgstr ""
+
+#: sigrokfusion.py:677
+#, python-brace-format
+msgid ""
+"<b>File:</b> {path}<br><b>Samplerate:</b> {sr} Hz<br><b>Logic channels:</b> "
+"{n_logic}<br><b>Analog channels:</b> {n_analog}"
+msgstr ""
+
+#: sigrokfusion.py:698
+msgid " samples"
+msgstr ""
+
+#: sigrokfusion.py:700
+msgid ""
+"Splice point (anchor): sample index used to align files. Data before and "
+"after the anchor is preserved. Click on a plot to select."
+msgstr ""
+
+#: sigrokfusion.py:704
+msgid "Anchor:"
+msgstr ""
+
+#: sigrokfusion.py:840
+msgid "Logic channels"
+msgstr ""
+
+#: sigrokfusion.py:871
+msgid "Analog channels"
+msgstr ""
+
+#: sigrokfusion.py:1070
+msgid "No files to process"
+msgstr ""
+
+#: sigrokfusion.py:1087
+msgid "No channels selected for saving"
+msgstr ""
+
+#: sigrokfusion.py:1109
+msgid "Resulting data length is zero"
+msgstr ""
+
+#: sigrokfusion.py:1243 sigrokfusion.py:1668
+msgid "Sigrok data fusion tool"
+msgstr ""
+
+#: sigrokfusion.py:1265
+msgid "&File"
+msgstr ""
+
+#: sigrokfusion.py:1268 sigrokfusion.py:1320
+msgid "New"
+msgstr ""
+
+#: sigrokfusion.py:1274 sigrokfusion.py:1326
+msgid "Open"
+msgstr ""
+
+#: sigrokfusion.py:1280 sigrokfusion.py:1332
+msgid "Save"
+msgstr ""
+
+#: sigrokfusion.py:1286
+msgid "Save As..."
+msgstr ""
+
+#: sigrokfusion.py:1294 sigrokfusion.py:1340
+msgid "Import data"
+msgstr ""
+
+#: sigrokfusion.py:1300 sigrokfusion.py:1346
+msgid "Export data"
+msgstr ""
+
+#: sigrokfusion.py:1308
+msgid "Quit"
+msgstr ""
+
+#: sigrokfusion.py:1314
+msgid "Main"
+msgstr ""
+
+#: sigrokfusion.py:1321
+msgid "New (Ctrl+N)"
+msgstr ""
+
+#: sigrokfusion.py:1327
+msgid "Open session (Ctrl+O)"
+msgstr ""
+
+#: sigrokfusion.py:1333
+msgid "Save session (Ctrl+S)"
+msgstr ""
+
+#: sigrokfusion.py:1341
+msgid "Import data (Ctrl+I)"
+msgstr ""
+
+#: sigrokfusion.py:1347
+msgid "Export data (Ctrl+E)"
+msgstr ""
+
+#: sigrokfusion.py:1360
+msgid "Select .srzip files"
+msgstr ""
+
+#: sigrokfusion.py:1361
+msgid "SRZIP files (*.srzip *.sr);;All files (*)"
+msgstr ""
+
+#: sigrokfusion.py:1378 sigrokfusion.py:1385 sigrokfusion.py:1617
+msgid "Error"
+msgstr ""
+
+#: sigrokfusion.py:1379
+#, python-brace-format
+msgid ""
+"Failed to read {path}:\n"
+"{error}"
+msgstr ""
+
+#: sigrokfusion.py:1386
+#, python-brace-format
+msgid ""
+"Could not determine samplerate in:\n"
+"{path}"
+msgstr ""
+
+#: sigrokfusion.py:1393
+msgid "Samplerate mismatch"
+msgstr ""
+
+#: sigrokfusion.py:1394
+#, python-brace-format
+msgid ""
+"File:\n"
+"{path}\n"
+"\n"
+"has samplerate {sr:.0f} Hz,\n"
+"expected {expected:.0f} Hz.\n"
+"\n"
+"The file will not be opened."
+msgstr ""
+
+#: sigrokfusion.py:1550
+msgid "Save session"
+msgstr ""
+
+#: sigrokfusion.py:1551 sigrokfusion.py:1581
+msgid "SRZIP Session (*.srzipset *.json);;All files (*)"
+msgstr ""
+
+#: sigrokfusion.py:1571
+msgid "Session save error"
+msgstr ""
+
+#: sigrokfusion.py:1573 sigrokfusion.py:1656
+msgid "Done"
+msgstr ""
+
+#: sigrokfusion.py:1574
+#, python-brace-format
+msgid ""
+"Session saved:\n"
+"{path}"
+msgstr ""
+
+#: sigrokfusion.py:1580
+msgid "Load session"
+msgstr ""
+
+#: sigrokfusion.py:1597
+msgid "Session load error"
+msgstr ""
+
+#: sigrokfusion.py:1617
+msgid "No files open"
+msgstr ""
+
+#: sigrokfusion.py:1624
+msgid "Export"
+msgstr ""
+
+#: sigrokfusion.py:1625
+msgid "SRZIP files (*.srzip *.sr)"
+msgstr ""
+
+#: sigrokfusion.py:1650
+msgid "Processing error"
+msgstr ""
+
+#: sigrokfusion.py:1657
+#, python-brace-format
+msgid ""
+"File saved successfully:\n"
+"{path}"
+msgstr ""

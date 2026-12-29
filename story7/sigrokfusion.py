@@ -20,6 +20,7 @@ import colorsys
 import json
 import gettext
 import locale as _locale
+import site
 
 import numpy as np
 
@@ -43,14 +44,14 @@ DOMAIN = 'sigrokfusion'
 # Заглушка до инициализации: возвращает строку как есть.
 _ = lambda s: s
 
-
 def _find_localedir():
     """Return the first existing locale directory.
 
     Search order:
       1. ``build/locale`` next to this script (development tree);
-      2. ``/usr/share/locale`` (system-wide install);
-      3. ``locale`` next to this script (fallback).
+      2. ``<sys.prefix>/share/locale`` (pip / system install);
+      3. ``/usr/share/locale`` (system-wide install);
+      4. ``locale`` next to this script (fallback).
 
     Returns:
         Path to the locale directory (may not exist).
@@ -58,9 +59,17 @@ def _find_localedir():
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         os.path.join(here, 'build', 'locale'),
+        os.path.join(sys.prefix, 'share', 'locale'),
         '/usr/share/locale',
         os.path.join(here, 'locale'),
     ]
+    # Add user-level installation path (~/.local/share/locale)
+    try:
+        user_base = site.getuserbase()
+        if user_base:
+            candidates.insert(1, os.path.join(user_base, 'share', 'locale'))
+    except Exception:
+        pass
     for d in candidates:
         if os.path.isdir(d):
             return d
