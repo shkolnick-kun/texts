@@ -18,6 +18,8 @@ import struct
 import zipfile
 import colorsys
 import json
+import gettext
+import locale as _locale
 
 import numpy as np
 
@@ -30,6 +32,62 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QSettings
 from PyQt5.QtGui import QCursor, QKeySequence
+
+
+# ============================================================================
+# i18n (gettext)
+# ============================================================================
+
+DOMAIN = 'sigrokfusion'
+
+# Заглушка до инициализации: возвращает строку как есть.
+_ = lambda s: s
+
+
+def _find_localedir():
+    """Return the first existing locale directory.
+
+    Search order:
+      1. ``build/locale`` next to this script (development tree);
+      2. ``/usr/share/locale`` (system-wide install);
+      3. ``locale`` next to this script (fallback).
+
+    Returns:
+        Path to the locale directory (may not exist).
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, 'build', 'locale'),
+        '/usr/share/locale',
+        os.path.join(here, 'locale'),
+    ]
+    for d in candidates:
+        if os.path.isdir(d):
+            return d
+    return candidates[0]
+
+
+def setup_i18n():
+    """Initialize gettext and bind the global ``_`` function.
+
+    The language is taken from the environment (``LANGUAGE``, ``LC_ALL``,
+    ``LC_MESSAGES``, ``LANG``). If no translation is found, English
+    (the source language) is used as a fallback.
+    """
+    global _
+    try:
+        lang = _locale.getlocale()[0] or 'en'
+    except Exception:
+        lang = 'en'
+
+    localedir = _find_localedir()
+    try:
+        trans = gettext.translation(
+            DOMAIN, localedir=localedir,
+            languages=[lang, lang.split('_')[0]], fallback=True)
+    except Exception:
+        trans = gettext.NullTranslations()
+    _ = trans.gettext
 
 
 # ============================================================================
@@ -113,7 +171,7 @@ def read_metadata(path: str) -> dict:
     """
     with zipfile.ZipFile(path, 'r') as zf:
         if 'metadata' not in zf.namelist():
-            raise ValueError(f"Файл {path} не содержит metadata")
+            raise ValueError(_("File {path} has no metadata entry").format(path=path))
         txt = zf.read('metadata').decode('utf-8', errors='replace')
         names = zf.namelist()
 
@@ -446,7 +504,7 @@ class SignalPlotWidget(QWidget):
 
         if logic_arr is None or logic_arr.shape[0] == 0:
             if not analog_dict:
-                print("[set_data] нет данных")
+                print("[set_data] no data")
                 return
             logic_arr = np.zeros((0, 1), dtype=np.uint8)
 
@@ -460,7 +518,7 @@ class SignalPlotWidget(QWidget):
             col = bit_index // 8
             bit = bit_index % 8
             if col >= logic_arr.shape[1]:
-                print(f"[set_data] probe{pidx}: col={col} >= shape[1]={logic_arr.shape[1]} — ПРОПУЩЕН")
+                print(f"[set_data] probe{pidx}: col={col} >= shape[1]={logic_arr.shape[1]} — SKIPPED")
                 continue
             bits = ((logic_arr[:, col] >> bit) & 1).astype(np.float32)
             channels.append({
@@ -474,7 +532,7 @@ class SignalPlotWidget(QWidget):
 
         for aidx, arr in sorted(analog_dict.items()):
             if arr is None or arr.size == 0:
-                print(f"[set_data] analog{aidx}: пуст — ПРОПУЩЕН")
+                print(f"[set_data] analog{aidx}: empty — SKIPPED")
                 continue
             xa = np.arange(arr.size, dtype=np.float32)
             lo, hi = float(arr.min()), float(arr.max())
@@ -491,7 +549,7 @@ class SignalPlotWidget(QWidget):
             })
 
         if not channels:
-            print("[set_data] нет каналов для отображения")
+            print("[set_data] no channels to display")
             return
 
         n_ch = len(channels)
@@ -506,7 +564,7 @@ class SignalPlotWidget(QWidget):
             # X axis on every plot; labels only on the bottom one
             pi.showAxis('bottom', True)
             if i == n_ch - 1:
-                pi.setLabel('bottom', 'Сэмпл')
+                pi.setLabel('bottom', _("Sample"))
                 pi.getAxis('bottom').setHeight(self.BOTTOM_AXIS_HEIGHT)
                 pi.getAxis('bottom').setStyle(showValues=True)
             else:
@@ -613,12 +671,19 @@ class PlotTab(QWidget):
         """Create the tab UI: info label, plot widget, and anchor spinbox."""
         root = QVBoxLayout(self)
 
-        info = QLabel(
-            f"<b>Файл:</b> {self.path}<br>"
-            f"<b>Частота:</b> {self.meta['samplerate_hz']:.0f} Гц<br>"
-            f"<b>Логических каналов:</b> {len(self.meta['probes'])}<br>"
-            f"<b>Аналоговых каналов:</b> {len(self.meta['analog'])}"
-        )
+        sr_text = (f"{self.meta['samplerate_hz']:.0f}"
+                   if self.meta['samplerate_hz'] is not None else "?")
+        info = QLabel(_(
+            "<b>File:</b> {path}<br>"
+            "<b>Samplerate:</b> {sr} Hz<br>"
+            "<b>Logic channels:</b> {n_logic}<br>"
+            "<b>Analog channels:</b> {n_analog}"
+        ).format(
+            path=self.path,
+            sr=sr_text,
+            n_logic=len(self.meta['probes']),
+            n_analog=len(self.meta['analog']),
+        ))
         info.setWordWrap(True)
         root.addWidget(info)
 
@@ -630,18 +695,18 @@ class PlotTab(QWidget):
         form = QFormLayout()
         self.offset_spin = QSpinBox()
         self.offset_spin.setRange(0, 2_000_000_000)
-        self.offset_spin.setSuffix(" сэмплов")
-        self.offset_spin.setToolTip(
-            "Точка склейки (якорь): индекс сэмпла, по которому файлы "
-            "выравниваются. Данные до и после якоря сохраняются. "
-            "Кликните по графику, чтобы выбрать.")
+        self.offset_spin.setSuffix(_(" samples"))
+        self.offset_spin.setToolTip(_(
+            "Splice point (anchor): sample index used to align files. "
+            "Data before and after the anchor is preserved. "
+            "Click on a plot to select."))
         self.offset_spin.valueChanged.connect(self._on_spin_changed)
-        form.addRow("Якорь:", self.offset_spin)
+        form.addRow(_("Anchor:"), self.offset_spin)
         root.addLayout(form)
 
     def _load_data(self):
         """Read logic and analog data from the file and pass it to the plot."""
-        print(f"\n=== Загрузка {self.path} ===")
+        print(f"\n=== Loading {self.path} ===")
         print(f"[_load_data] probes={sorted(self.meta['probes'].keys())}")
         print(f"[_load_data] analog={sorted(self.meta['analog'].keys())}")
         print(f"[_load_data] analog_map={self.meta['analog_map']}")
@@ -655,7 +720,7 @@ class PlotTab(QWidget):
                 data[:n * us], dtype=np.uint8).reshape(n, us)
         except Exception as e:
             self._logic_arr = np.zeros((0, self.meta['unitsize']), dtype=np.uint8)
-            print(f"[_load_data] Ошибка чтения логики: {e}")
+            print(f"[_load_data] logic read error: {e}")
 
         print(f"[_load_data] logic_arr.shape={self._logic_arr.shape}")
 
@@ -667,9 +732,9 @@ class PlotTab(QWidget):
                     self._analog_data[idx] = d
                     print(f"[_load_data] analog{idx} (global {global_idx}): len={len(d)}")
                 else:
-                    print(f"[_load_data] analog{idx} (global {global_idx}): НЕ НАЙДЕН")
+                    print(f"[_load_data] analog{idx} (global {global_idx}): NOT FOUND")
             except Exception as e:
-                print(f"[_load_data] Ошибка чтения аналога {idx} "
+                print(f"[_load_data] analog read error {idx} "
                       f"(global {global_idx}): {e}")
 
         print(f"[_load_data] analog_data keys={sorted(self._analog_data.keys())}")
@@ -772,7 +837,7 @@ class ChannelsPanel(QWidget):
         probe_indices = sorted(
             idx for (kind, idx) in tab.channel_state if kind == 'probe')
         if probe_indices:
-            gb = QGroupBox("Логические каналы")
+            gb = QGroupBox(_("Logic channels"))
             v = QVBoxLayout(gb)
             for idx in probe_indices:
                 st = tab.channel_state[('probe', idx)]
@@ -803,7 +868,7 @@ class ChannelsPanel(QWidget):
         analog_indices = sorted(
             idx for (kind, idx) in tab.channel_state if kind == 'analog')
         if analog_indices:
-            gb = QGroupBox("Аналоговые каналы")
+            gb = QGroupBox(_("Analog channels"))
             v = QVBoxLayout(gb)
             for idx in analog_indices:
                 st = tab.channel_state[('analog', idx)]
@@ -1002,7 +1067,7 @@ def merge_and_save(file_tabs, output_path, progress_cb=None):
             resulting length is zero.
     """
     if not file_tabs:
-        raise ValueError("Нет файлов для обработки")
+        raise ValueError(_("No files to process"))
 
     multiple = len(file_tabs) > 1
 
@@ -1019,7 +1084,7 @@ def merge_and_save(file_tabs, output_path, progress_cb=None):
                 all_analog.append((tab, aidx, prefix + name))
 
     if not all_probes and not all_analog:
-        raise ValueError("Не выбрано ни одного канала для сохранения")
+        raise ValueError(_("No channels selected for saving"))
 
     file_lengths = {}
     anchors = {}
@@ -1041,7 +1106,7 @@ def merge_and_save(file_tabs, output_path, progress_cb=None):
     total_samples = out_end - out_start
 
     if total_samples <= 0:
-        raise ValueError("Итоговая длина данных равна 0")
+        raise ValueError(_("Resulting data length is zero"))
 
     def to_out_index(p):
         return p - out_start
@@ -1175,7 +1240,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Sigrok data fusion tool")
+        self.setWindowTitle(_("Sigrok data fusion tool"))
         self.resize(1200, 800)
 
         self.expected_samplerate = None
@@ -1197,28 +1262,28 @@ class MainWindow(QMainWindow):
         """Create the File menu, toolbar, and status-bar progress bar."""
         # --- File menu ---
         menubar = self.menuBar()
-        file_menu = menubar.addMenu("&Файл")
+        file_menu = menubar.addMenu(_("&File"))
 
         new_act = QAction(self.style().standardIcon(QStyle.SP_FileIcon),
-                          "Создать", self)
+                          _("New"), self)
         new_act.setShortcut(QKeySequence.New)
         new_act.triggered.connect(self.new_session)
         file_menu.addAction(new_act)
 
         open_act = QAction(self.style().standardIcon(QStyle.SP_DirOpenIcon),
-                           "Открыть", self)
+                           _("Open"), self)
         open_act.setShortcut(QKeySequence.Open)
         open_act.triggered.connect(self.load_session_dialog)
         file_menu.addAction(open_act)
 
         save_act = QAction(self.style().standardIcon(QStyle.SP_DialogSaveButton),
-                           "Сохранить", self)
+                           _("Save"), self)
         save_act.setShortcut(QKeySequence.Save)
         save_act.triggered.connect(self.save_session)
         file_menu.addAction(save_act)
 
         save_as_act = QAction(self.style().standardIcon(QStyle.SP_DialogSaveButton),
-                              "Сохранить как...", self)
+                              _("Save As..."), self)
         save_as_act.setShortcut(QKeySequence.SaveAs)
         save_as_act.triggered.connect(self.save_session_as)
         file_menu.addAction(save_as_act)
@@ -1226,13 +1291,13 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
 
         import_act = QAction(self.style().standardIcon(QStyle.SP_ArrowDown),
-                             "Импорт данных", self)
+                             _("Import data"), self)
         import_act.setShortcut(QKeySequence("Ctrl+I"))
         import_act.triggered.connect(self.open_files_dialog)
         file_menu.addAction(import_act)
 
         export_act = QAction(self.style().standardIcon(QStyle.SP_ArrowUp),
-                             "Экспорт данных", self)
+                             _("Export data"), self)
         export_act.setShortcut(QKeySequence("Ctrl+E"))
         export_act.triggered.connect(self.process_and_save)
         file_menu.addAction(export_act)
@@ -1240,46 +1305,46 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
 
         quit_act = QAction(self.style().standardIcon(QStyle.SP_DialogCloseButton),
-                           "Выход", self)
+                           _("Quit"), self)
         quit_act.setShortcut(QKeySequence.Quit)
         quit_act.triggered.connect(self.close)
         file_menu.addAction(quit_act)
 
         # --- Toolbar with standard icons ---
-        tb = QToolBar("Основная")
+        tb = QToolBar(_("Main"))
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self.addToolBar(tb)
 
         new_tb = QAction(self.style().standardIcon(QStyle.SP_FileIcon),
-                         "Создать", self)
-        new_tb.setToolTip("Создать (Ctrl+N)")
+                         _("New"), self)
+        new_tb.setToolTip(_("New (Ctrl+N)"))
         new_tb.triggered.connect(self.new_session)
         tb.addAction(new_tb)
 
         open_tb = QAction(self.style().standardIcon(QStyle.SP_DirOpenIcon),
-                          "Открыть", self)
-        open_tb.setToolTip("Открыть сессию (Ctrl+O)")
+                          _("Open"), self)
+        open_tb.setToolTip(_("Open session (Ctrl+O)"))
         open_tb.triggered.connect(self.load_session_dialog)
         tb.addAction(open_tb)
 
         save_tb = QAction(self.style().standardIcon(QStyle.SP_DialogSaveButton),
-                          "Сохранить", self)
-        save_tb.setToolTip("Сохранить сессию (Ctrl+S)")
+                          _("Save"), self)
+        save_tb.setToolTip(_("Save session (Ctrl+S)"))
         save_tb.triggered.connect(self.save_session)
         tb.addAction(save_tb)
 
         tb.addSeparator()
 
         import_tb = QAction(self.style().standardIcon(QStyle.SP_ArrowDown),
-                            "Импорт данных", self)
-        import_tb.setToolTip("Импорт данных (Ctrl+I)")
+                            _("Import data"), self)
+        import_tb.setToolTip(_("Import data (Ctrl+I)"))
         import_tb.triggered.connect(self.open_files_dialog)
         tb.addAction(import_tb)
 
         export_tb = QAction(self.style().standardIcon(QStyle.SP_ArrowUp),
-                            "Экспорт данных", self)
-        export_tb.setToolTip("Экспорт данных (Ctrl+E)")
+                            _("Export data"), self)
+        export_tb.setToolTip(_("Export data (Ctrl+E)"))
         export_tb.triggered.connect(self.process_and_save)
         tb.addAction(export_tb)
         self.process_act = export_tb  # disabled during export
@@ -1291,9 +1356,9 @@ class MainWindow(QMainWindow):
 
     def open_files_dialog(self):
         """Show a file dialog and import the selected ``.srzip`` files."""
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, "Выбрать .srzip файлы", "",
-            "SRZIP files (*.srzip *.sr);;Все файлы (*)"
+        paths, _filter = QFileDialog.getOpenFileNames(
+            self, _("Select .srzip files"), "",
+            _("SRZIP files (*.srzip *.sr);;All files (*)")
         )
         if paths:
             self.open_files(paths)
@@ -1310,24 +1375,27 @@ class MainWindow(QMainWindow):
             try:
                 meta = read_metadata(path)
             except Exception as e:
-                QMessageBox.critical(self, "Ошибка",
-                    f"Не удалось прочитать {path}:\n{e}")
+                QMessageBox.critical(self, _("Error"),
+                    _("Failed to read {path}:\n{error}").format(
+                        path=path, error=e))
                 continue
 
             sr = meta['samplerate_hz']
             if sr is None or sr <= 0:
-                QMessageBox.warning(self, "Ошибка",
-                    f"Не удалось определить частоту дискретизации в:\n{path}")
+                QMessageBox.warning(self, _("Error"),
+                    _("Could not determine samplerate in:\n{path}").format(
+                        path=path))
                 continue
 
             if self.expected_samplerate is None:
                 self.expected_samplerate = sr
             elif abs(sr - self.expected_samplerate) > 1e-6 * max(1.0, self.expected_samplerate):
-                QMessageBox.warning(self, "Несовпадение частоты",
-                    f"Файл:\n{path}\n\n"
-                    f"имеет частоту {sr:.0f} Гц,\n"
-                    f"ожидается {self.expected_samplerate:.0f} Гц.\n\n"
-                    "Файл не будет открыт.")
+                QMessageBox.warning(self, _("Samplerate mismatch"),
+                    _("File:\n{path}\n\n"
+                      "has samplerate {sr:.0f} Hz,\n"
+                      "expected {expected:.0f} Hz.\n\n"
+                      "The file will not be opened.").format(
+                        path=path, sr=sr, expected=self.expected_samplerate))
                 continue
 
             self.input_area.add_file_tab(path, meta)
@@ -1417,12 +1485,12 @@ class MainWindow(QMainWindow):
                 path = raw_path
 
             if not os.path.exists(path):
-                print(f"[session] файл не найден: {path}")
+                print(f"[session] file not found: {path}")
                 continue
             try:
                 meta = read_metadata(path)
             except Exception as e:
-                print(f"[session] не удалось прочитать {path}: {e}")
+                print(f"[session] failed to read {path}: {e}")
                 continue
 
             sr = meta['samplerate_hz']
@@ -1478,9 +1546,9 @@ class MainWindow(QMainWindow):
     def save_session_as(self):
         """Prompt for a session file path and save the session there."""
         start_path = self._last_session_path or "session.srzipset"
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить сессию", start_path,
-            "SRZIP Session (*.srzipset *.json);;Все файлы (*)"
+        path, _filter = QFileDialog.getSaveFileName(
+            self, _("Save session"), start_path,
+            _("SRZIP Session (*.srzipset *.json);;All files (*)")
         )
         if not path:
             return
@@ -1500,17 +1568,17 @@ class MainWindow(QMainWindow):
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception as e:
-            QMessageBox.critical(self, "Ошибка сохранения сессии", str(e))
+            QMessageBox.critical(self, _("Session save error"), str(e))
             return
-        QMessageBox.information(self, "Готово",
-            f"Сессия сохранена:\n{path}")
+        QMessageBox.information(self, _("Done"),
+            _("Session saved:\n{path}").format(path=path))
 
     def load_session_dialog(self):
         """Prompt for a session file and load it."""
         start_path = self._last_session_path or ""
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Загрузить сессию", start_path,
-            "SRZIP Session (*.srzipset *.json);;Все файлы (*)"
+        path, _filter = QFileDialog.getOpenFileName(
+            self, _("Load session"), start_path,
+            _("SRZIP Session (*.srzipset *.json);;All files (*)")
         )
         if not path:
             return
@@ -1526,7 +1594,7 @@ class MainWindow(QMainWindow):
             with open(path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
         except Exception as e:
-            QMessageBox.critical(self, "Ошибка загрузки сессии", str(e))
+            QMessageBox.critical(self, _("Session load error"), str(e))
             return
         self._session_path = path
         self._last_session_path = path
@@ -1546,15 +1614,15 @@ class MainWindow(QMainWindow):
         """
         file_tabs = self.input_area.get_file_tabs()
         if not file_tabs:
-            QMessageBox.warning(self, "Ошибка", "Нет открытых файлов")
+            QMessageBox.warning(self, _("Error"), _("No files open"))
             return
 
         start_path = (self._last_export_path
                       or self._last_session_path
                       or "output.srzip")
-        output_path, _ = QFileDialog.getSaveFileName(
-            self, "Экспорт", start_path,
-            "SRZIP files (*.srzip *.sr)"
+        output_path, _filter = QFileDialog.getSaveFileName(
+            self, _("Export"), start_path,
+            _("SRZIP files (*.srzip *.sr)")
         )
         if not output_path:
             return
@@ -1579,14 +1647,14 @@ class MainWindow(QMainWindow):
             self.progress.setVisible(False)
             self.process_act.setEnabled(True)
             QApplication.restoreOverrideCursor()
-            QMessageBox.critical(self, "Ошибка обработки", str(e))
+            QMessageBox.critical(self, _("Processing error"), str(e))
             return
 
         self.progress.setVisible(False)
         self.process_act.setEnabled(True)
         QApplication.restoreOverrideCursor()
-        QMessageBox.information(self, "Готово",
-            f"Файл успешно сохранён:\n{output_path}")
+        QMessageBox.information(self, _("Done"),
+            _("File saved successfully:\n{path}").format(path=output_path))
 
 
 # ============================================================================
@@ -1595,8 +1663,9 @@ class MainWindow(QMainWindow):
 
 def main():
     """Application entry point."""
+    setup_i18n()
     app = QApplication(sys.argv)
-    app.setApplicationName("Sigrok data fusion tool")
+    app.setApplicationName(_("Sigrok data fusion tool"))
     win = MainWindow()
     win.show()
     sys.exit(app.exec_())

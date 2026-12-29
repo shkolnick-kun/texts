@@ -1,0 +1,243 @@
+# Russian translation for sigrokfusion.
+# Copyright (C) 2024 sigrokfusion contributors
+# This file is distributed under the same license as the sigrokfusion package.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: sigrokfusion\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-29 11:18+0500\n"
+"PO-Revision-Date: 2024-01-01 00:00+0000\n"
+"Last-Translator: sigrokfusion contributors\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n"
+"%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+#: sigrokfusion.py:174
+#, python-brace-format
+msgid "File {path} has no metadata entry"
+msgstr "Файл {path} не содержит записи metadata"
+
+#: sigrokfusion.py:567
+msgid "Sample"
+msgstr "Сэмпл"
+
+#: sigrokfusion.py:677
+#, python-brace-format
+msgid ""
+"<b>File:</b> {path}<br><b>Samplerate:</b> {sr} Hz<br><b>Logic channels:</b> "
+"{n_logic}<br><b>Analog channels:</b> {n_analog}"
+msgstr ""
+"<b>Файл:</b> {path}<br><b>Частота:</b> {sr} Гц<br><b>Логических каналов:</b> "
+"{n_logic}<br><b>Аналоговых каналов:</b> {n_analog}"
+
+#: sigrokfusion.py:698
+msgid " samples"
+msgstr " сэмплов"
+
+#: sigrokfusion.py:700
+msgid ""
+"Splice point (anchor): sample index used to align files. Data before and "
+"after the anchor is preserved. Click on a plot to select."
+msgstr ""
+"Точка склейки (якорь): индекс сэмпла, по которому файлы выравниваются. "
+"Данные до и после якоря сохраняются. Кликните по графику, чтобы выбрать."
+
+#: sigrokfusion.py:704
+msgid "Anchor:"
+msgstr "Якорь:"
+
+#: sigrokfusion.py:840
+msgid "Logic channels"
+msgstr "Логические каналы"
+
+#: sigrokfusion.py:871
+msgid "Analog channels"
+msgstr "Аналоговые каналы"
+
+#: sigrokfusion.py:1070
+msgid "No files to process"
+msgstr "Нет файлов для обработки"
+
+#: sigrokfusion.py:1087
+msgid "No channels selected for saving"
+msgstr "Не выбрано ни одного канала для сохранения"
+
+#: sigrokfusion.py:1109
+msgid "Resulting data length is zero"
+msgstr "Итоговая длина данных равна 0"
+
+#: sigrokfusion.py:1243 sigrokfusion.py:1668
+msgid "Sigrok data fusion tool"
+msgstr "Sigrok data fusion tool"
+
+#: sigrokfusion.py:1265
+msgid "&File"
+msgstr "&Файл"
+
+#: sigrokfusion.py:1268 sigrokfusion.py:1320
+msgid "New"
+msgstr "Создать"
+
+#: sigrokfusion.py:1274 sigrokfusion.py:1326
+msgid "Open"
+msgstr "Открыть"
+
+#: sigrokfusion.py:1280 sigrokfusion.py:1332
+msgid "Save"
+msgstr "Сохранить"
+
+#: sigrokfusion.py:1286
+msgid "Save As..."
+msgstr "Сохранить как..."
+
+#: sigrokfusion.py:1294 sigrokfusion.py:1340
+msgid "Import data"
+msgstr "Импорт данных"
+
+#: sigrokfusion.py:1300 sigrokfusion.py:1346
+msgid "Export data"
+msgstr "Экспорт данных"
+
+#: sigrokfusion.py:1308
+msgid "Quit"
+msgstr "Выход"
+
+#: sigrokfusion.py:1314
+msgid "Main"
+msgstr "Основная"
+
+#: sigrokfusion.py:1321
+msgid "New (Ctrl+N)"
+msgstr "Создать (Ctrl+N)"
+
+#: sigrokfusion.py:1327
+msgid "Open session (Ctrl+O)"
+msgstr "Открыть сессию (Ctrl+O)"
+
+#: sigrokfusion.py:1333
+msgid "Save session (Ctrl+S)"
+msgstr "Сохранить сессию (Ctrl+S)"
+
+#: sigrokfusion.py:1341
+msgid "Import data (Ctrl+I)"
+msgstr "Импорт данных (Ctrl+I)"
+
+#: sigrokfusion.py:1347
+msgid "Export data (Ctrl+E)"
+msgstr "Экспорт данных (Ctrl+E)"
+
+#: sigrokfusion.py:1360
+msgid "Select .srzip files"
+msgstr "Выбрать .srzip файлы"
+
+#: sigrokfusion.py:1361
+msgid "SRZIP files (*.srzip *.sr);;All files (*)"
+msgstr "SRZIP files (*.srzip *.sr);;Все файлы (*)"
+
+#: sigrokfusion.py:1378 sigrokfusion.py:1385 sigrokfusion.py:1617
+msgid "Error"
+msgstr "Ошибка"
+
+#: sigrokfusion.py:1379
+#, python-brace-format
+msgid ""
+"Failed to read {path}:\n"
+"{error}"
+msgstr ""
+"Не удалось прочитать {path}:\n"
+"{error}"
+
+#: sigrokfusion.py:1386
+#, python-brace-format
+msgid ""
+"Could not determine samplerate in:\n"
+"{path}"
+msgstr ""
+"Не удалось определить частоту дискретизации в:\n"
+"{path}"
+
+#: sigrokfusion.py:1393
+msgid "Samplerate mismatch"
+msgstr "Несовпадение частоты"
+
+#: sigrokfusion.py:1394
+#, python-brace-format
+msgid ""
+"File:\n"
+"{path}\n"
+"\n"
+"has samplerate {sr:.0f} Hz,\n"
+"expected {expected:.0f} Hz.\n"
+"\n"
+"The file will not be opened."
+msgstr ""
+"Файл:\n"
+"{path}\n"
+"\n"
+"имеет частоту {sr:.0f} Гц,\n"
+"ожидается {expected:.0f} Гц.\n"
+"\n"
+"Файл не будет открыт."
+
+#: sigrokfusion.py:1550
+msgid "Save session"
+msgstr "Сохранить сессию"
+
+#: sigrokfusion.py:1551 sigrokfusion.py:1581
+msgid "SRZIP Session (*.srzipset *.json);;All files (*)"
+msgstr "SRZIP Session (*.srzipset *.json);;Все файлы (*)"
+
+#: sigrokfusion.py:1571
+msgid "Session save error"
+msgstr "Ошибка сохранения сессии"
+
+#: sigrokfusion.py:1573 sigrokfusion.py:1656
+msgid "Done"
+msgstr "Готово"
+
+#: sigrokfusion.py:1574
+#, python-brace-format
+msgid ""
+"Session saved:\n"
+"{path}"
+msgstr ""
+"Сессия сохранена:\n"
+"{path}"
+
+#: sigrokfusion.py:1580
+msgid "Load session"
+msgstr "Загрузить сессию"
+
+#: sigrokfusion.py:1597
+msgid "Session load error"
+msgstr "Ошибка загрузки сессии"
+
+#: sigrokfusion.py:1617
+msgid "No files open"
+msgstr "Нет открытых файлов"
+
+#: sigrokfusion.py:1624
+msgid "Export"
+msgstr "Экспорт"
+
+#: sigrokfusion.py:1625
+msgid "SRZIP files (*.srzip *.sr)"
+msgstr "SRZIP files (*.srzip *.sr)"
+
+#: sigrokfusion.py:1650
+msgid "Processing error"
+msgstr "Ошибка обработки"
+
+#: sigrokfusion.py:1657
+#, python-brace-format
+msgid ""
+"File saved successfully:\n"
+"{path}"
+msgstr ""
+"Файл успешно сохранён:\n"
+"{path}"
