@@ -79,6 +79,10 @@ def get_data_files():
     return entries
 
 
+# Compile translations before computing data_files, so that .mo files
+# are present when get_data_files() is called.
+build_translations()
+
 setup(
     cmdclass={'build_py': BuildPyWithTranslations},
     data_files=get_data_files(),
