@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SRZIP Signal Combiner — merge several Sigrok/PulseView (.srzip) files
+Sigrok data fusion tool — merge several Sigrok/PulseView (.srzip) files
 with time alignment by an anchor (splice point).
 
 Author: anonimous <shkolnick.kun@gmail.com>
@@ -17,6 +17,7 @@ import re
 import struct
 import zipfile
 import colorsys
+import json
 
 import numpy as np
 
@@ -1114,6 +1115,53 @@ def merge_and_save(file_tabs, output_path, progress_cb=None):
 
 
 # ============================================================================
+# Session path helpers
+# ============================================================================
+
+def _to_session_rel(abs_path: str, session_path: str) -> str:
+    """Convert an absolute path to one relative to the session file directory.
+
+    The result always uses ``/`` as a separator so that sessions remain
+    portable between Windows and POSIX systems. If a relative path cannot
+    be computed (e.g. different drives on Windows), the absolute path is
+    returned unchanged.
+
+    Args:
+        abs_path: Absolute path to an input file.
+        session_path: Path to the ``.srzipset`` session file.
+
+    Returns:
+        Relative path with ``/`` separators, or ``abs_path`` as a fallback.
+    """
+    base = os.path.dirname(os.path.abspath(session_path))
+    try:
+        rel = os.path.relpath(os.path.abspath(abs_path), base)
+        return rel.replace(os.sep, '/')
+    except ValueError:
+        return abs_path
+
+
+def _from_session_rel(rel_path: str, session_path: str) -> str:
+    """Resolve a path stored in a session file to an absolute path.
+
+    Absolute paths (old session format or a fallback) are returned as is.
+    Relative paths are resolved against the directory containing the
+    session file.
+
+    Args:
+        rel_path: Path as stored in the session file.
+        session_path: Path to the ``.srzipset`` session file.
+
+    Returns:
+        Absolute, normalized path to the input file.
+    """
+    if os.path.isabs(rel_path):
+        return rel_path
+    base = os.path.dirname(os.path.abspath(session_path))
+    return os.path.normpath(os.path.join(base, rel_path))
+
+
+# ============================================================================
 # MainWindow
 # ============================================================================
 
@@ -1121,12 +1169,13 @@ class MainWindow(QMainWindow):
     """Application main window.
 
     Manages the toolbar, File menu, session (de)serialization, and the
-    export workflow. The last export path is persisted via ``QSettings``.
+    export workflow. The last export path and the last session path are
+    persisted via ``QSettings``.
     """
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SRZIP Signal Combiner")
+        self.setWindowTitle("Sigrok data fusion tool")
         self.resize(1200, 800)
 
         self.expected_samplerate = None
@@ -1135,6 +1184,8 @@ class MainWindow(QMainWindow):
         self._settings = QSettings("SRZIP", "SignalCombiner")
         self._last_export_path = self._settings.value(
             "last_export_path", "", type=str)
+        self._last_session_path = self._settings.value(
+            "last_session_path", "", type=str)
 
         self.input_area = InputArea()
         self.input_area.set_on_empty_callback(self._on_input_empty)
@@ -1294,8 +1345,15 @@ class MainWindow(QMainWindow):
 
     # ---------- Session save / load ----------
 
-    def _collect_session(self):
+    def _collect_session(self, session_path):
         """Serialize current tabs, channel states, and anchors to a dict.
+
+        Input file paths are stored relative to the directory containing
+        ``session_path`` (using ``/`` separators) so that the session file
+        can be moved together with the input files.
+
+        Args:
+            session_path: Path to the ``.srzipset`` file being written.
 
         Returns:
             A JSON-serializable session dictionary.
@@ -1319,32 +1377,46 @@ class MainWindow(QMainWindow):
                         'name': st['name'],
                     })
             files.append({
-                'path': tab.path,
+                'path': _to_session_rel(tab.path, session_path),
                 'anchor': tab.get_anchor(),
                 'probes': probes,
                 'analog': analog,
             })
         return {
-            'version': 1,
+            'version': 2,
+            'path_base': 'session_dir',
             'samplerate_hz': self.expected_samplerate,
             'files': files,
         }
 
-    def _apply_session(self, data):
+    def _apply_session(self, data, session_path):
         """Restore tabs, channel states, and anchors from a session dict.
 
-        Missing files and mismatched samplerates are skipped.
+        Missing files and mismatched samplerates are skipped. For session
+        format version 2 and above, relative paths are resolved against
+        ``session_path``'s directory; for older versions, paths are treated
+        as absolute.
 
         Args:
             data: Session dictionary as produced by :meth:`_collect_session`.
+            session_path: Path to the ``.srzipset`` file being loaded.
         """
         while self.input_area.tabs.count() > 0:
             self.input_area._on_close(0)
         self.expected_samplerate = None
 
+        version = data.get('version', 1)
+
         for fdesc in data.get('files', []):
-            path = fdesc.get('path')
-            if not path or not os.path.exists(path):
+            raw_path = fdesc.get('path')
+            if not raw_path:
+                continue
+            if version >= 2:
+                path = _from_session_rel(raw_path, session_path)
+            else:
+                path = raw_path
+
+            if not os.path.exists(path):
                 print(f"[session] файл не найден: {path}")
                 continue
             try:
@@ -1397,19 +1469,24 @@ class MainWindow(QMainWindow):
     def save_session(self):
         """Save the session to the current path or prompt via ``Save As``."""
         if self._session_path:
+            self._last_session_path = self._session_path
+            self._settings.setValue("last_session_path", self._session_path)
             self._write_session(self._session_path)
         else:
             self.save_session_as()
 
     def save_session_as(self):
         """Prompt for a session file path and save the session there."""
+        start_path = self._last_session_path or "session.srzipset"
         path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить сессию", "session.srzipset",
+            self, "Сохранить сессию", start_path,
             "SRZIP Session (*.srzipset *.json);;Все файлы (*)"
         )
         if not path:
             return
         self._session_path = path
+        self._last_session_path = path
+        self._settings.setValue("last_session_path", path)
         self._write_session(path)
 
     def _write_session(self, path):
@@ -1418,9 +1495,8 @@ class MainWindow(QMainWindow):
         Args:
             path: Destination path.
         """
-        import json
         try:
-            data = self._collect_session()
+            data = self._collect_session(path)
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception as e:
@@ -1431,8 +1507,9 @@ class MainWindow(QMainWindow):
 
     def load_session_dialog(self):
         """Prompt for a session file and load it."""
+        start_path = self._last_session_path or ""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Загрузить сессию", "",
+            self, "Загрузить сессию", start_path,
             "SRZIP Session (*.srzipset *.json);;Все файлы (*)"
         )
         if not path:
@@ -1445,7 +1522,6 @@ class MainWindow(QMainWindow):
         Args:
             path: Session file path.
         """
-        import json
         try:
             with open(path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
@@ -1453,7 +1529,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка загрузки сессии", str(e))
             return
         self._session_path = path
-        self._apply_session(data)
+        self._last_session_path = path
+        self._settings.setValue("last_session_path", path)
+        self._apply_session(data, path)
 
     # ---------- Export ----------
 
@@ -1462,13 +1540,18 @@ class MainWindow(QMainWindow):
 
         Remembers the chosen path in ``QSettings`` for the next export.
         Shows a progress bar and blocks the Export action while running.
+
+        The initial dialog path is ``last_export_path``; if it is empty,
+        the last session path is used, falling back to ``output.srzip``.
         """
         file_tabs = self.input_area.get_file_tabs()
         if not file_tabs:
             QMessageBox.warning(self, "Ошибка", "Нет открытых файлов")
             return
 
-        start_path = self._last_export_path or "output.srzip"
+        start_path = (self._last_export_path
+                      or self._last_session_path
+                      or "output.srzip")
         output_path, _ = QFileDialog.getSaveFileName(
             self, "Экспорт", start_path,
             "SRZIP files (*.srzip *.sr)"
@@ -1513,7 +1596,7 @@ class MainWindow(QMainWindow):
 def main():
     """Application entry point."""
     app = QApplication(sys.argv)
-    app.setApplicationName("SRZIP Signal Combiner")
+    app.setApplicationName("Sigrok data fusion tool")
     win = MainWindow()
     win.show()
     sys.exit(app.exec_())
